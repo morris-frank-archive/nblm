@@ -1,6 +1,19 @@
-notebooks/
-accounts.toml
-mise.local.toml
+# Python
 .venv/
 __pycache__/
+*.pyc
+.ruff_cache/
+.pytest_cache/
+dist/
+build/
+# Tools
+.mise/
 .DS_Store
+# Secrets and personal config, auto-loaded by mise; .env.example documents every key
+.env
+.env.local
+mise.local.toml
+# Per-user account list; accounts.example.toml documents the shape
+accounts.toml
+# Synced notebook content: data, not source
+notebooks/

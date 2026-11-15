@@ -9,7 +9,17 @@ Without it: the active gcloud account with $NOTEBOOKLM_PROJECT_NUMBER / $NOTEBOO
 Output:   $NBLM_OUT (default ./notebooks next to this file): <notebook-id>/ + index.json.
 API is Pre-GA (v1alpha); audio download uses the web UI's undocumented batchexecute RPC.
 """
-import argparse, json, os, re, subprocess, sys, time, tomllib, urllib.parse, webbrowser
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.parse
+import webbrowser
 from dataclasses import dataclass
 from datetime import datetime
 from functools import cache
@@ -20,12 +30,22 @@ from urllib.request import Request, urlopen
 HERE = Path(__file__).resolve().parent
 OUT = Path(os.environ.get("NBLM_OUT", HERE / "notebooks"))
 MIME = {
-    "pdf": "application/pdf", "txt": "text/plain", "md": "text/markdown",
+    "pdf": "application/pdf",
+    "txt": "text/plain",
+    "md": "text/markdown",
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     "xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    "mp3": "audio/mpeg", "mpeg": "audio/mpeg", "wav": "audio/wav", "m4a": "audio/m4a", "aac": "audio/aac",
-    "ogg": "audio/ogg", "opus": "audio/ogg", "mp4": "video/mp4", "png": "image/png", "jpg": "image/jpeg",
+    "mp3": "audio/mpeg",
+    "mpeg": "audio/mpeg",
+    "wav": "audio/wav",
+    "m4a": "audio/m4a",
+    "aac": "audio/aac",
+    "ogg": "audio/ogg",
+    "opus": "audio/ogg",
+    "mp4": "video/mp4",
+    "png": "image/png",
+    "jpg": "image/jpeg",
     "jpeg": "image/jpeg",
 }
 AUDIO_EXT = {"audio/wav": ".wav", "audio/mp4": ".m4a", "audio/mpeg": ".mp3"}
@@ -41,10 +61,12 @@ class Account:
     authuser: int | None = None  # Google account index inside that Chrome profile
 
     @property
-    def label(self): return self.email or "active"
+    def label(self):
+        return self.email or "active"
 
     @property
-    def base(self): return f"v1alpha/projects/{self.project}/locations/{self.location}/notebooks"
+    def base(self):
+        return f"v1alpha/projects/{self.project}/locations/{self.location}/notebooks"
 
 
 def accounts() -> list[Account]:
@@ -53,9 +75,14 @@ def accounts() -> list[Account]:
         return [Account(**a) for a in tomllib.loads(f.read_text())["account"]]
     if not (p := os.environ.get("NOTEBOOKLM_PROJECT_NUMBER")):
         sys.exit(f"no {f} and no NOTEBOOKLM_PROJECT_NUMBER")
-    return [Account(p, os.environ.get("NOTEBOOKLM_LOCATION", "global"),
-                    endpoint=os.environ.get("NOTEBOOKLM_ENDPOINT_LOCATION"),
-                    chrome_profile=os.environ.get("NOTEBOOKLM_CHROME_PROFILE", "Default"))]
+    return [
+        Account(
+            p,
+            os.environ.get("NOTEBOOKLM_LOCATION", "global"),
+            endpoint=os.environ.get("NOTEBOOKLM_ENDPOINT_LOCATION"),
+            chrome_profile=os.environ.get("NOTEBOOKLM_CHROME_PROFILE", "Default"),
+        )
+    ]
 
 
 @cache
@@ -83,6 +110,7 @@ def web_url(a: Account, nb: str) -> str:
 
 # --- sync ---------------------------------------------------------------------------------------
 
+
 def list_notebooks(a: Account) -> list[dict]:
     out, page = [], ""
     while True:
@@ -95,6 +123,7 @@ def list_notebooks(a: Account) -> list[dict]:
 def fetch_audio(a: Account, nb: str, d: Path) -> Path | None:
     """Audio overview via the web UI's batchexecute RPC (ca0cne) with Chrome cookies; may break."""
     from pycookiecheat import chrome_cookies
+
     page = web_url(a, nb)
     jar = Path.home() / "Library/Application Support/Google/Chrome" / a.chrome_profile / "Cookies"
     cookie = "; ".join(f"{k}={v}" for k, v in chrome_cookies(page, cookie_file=str(jar)).items())
@@ -108,18 +137,34 @@ def fetch_audio(a: Account, nb: str, d: Path) -> Path | None:
             return r.read().decode()
 
     html = get(page)
-    tok = {k: (m.group(1) if (m := re.search(rf'"{k}":"([^"]+)"', html)) else None)
-           for k in ("SNlM0e", "cfb2h", "FdrFJe")}
+    tok = {
+        k: (m.group(1) if (m := re.search(rf'"{k}":"([^"]+)"', html)) else None) for k in ("SNlM0e", "cfb2h", "FdrFJe")
+    }
     if not tok["SNlM0e"]:
         raise RuntimeError(f"no web session for {a.label} in Chrome '{a.chrome_profile}'")
     inner = json.dumps([[2], nb, {"70000": f"projects/{a.project}/locations/{a.location}/notebooks/{nb}"}])
-    body = urllib.parse.urlencode({"f.req": json.dumps([[["ca0cne", inner, None, "generic"]]]),
-                                   "at": tok["SNlM0e"]}).encode()
-    qs = {"rpcids": "ca0cne", "source-path": f"/{a.location}/notebook/{nb}", "bl": tok["cfb2h"],
-          "f.sid": tok["FdrFJe"], "hl": "en", **({"authuser": a.authuser} if a.authuser is not None else {})}
+    body = urllib.parse.urlencode(
+        {"f.req": json.dumps([[["ca0cne", inner, None, "generic"]]]), "at": tok["SNlM0e"]}
+    ).encode()
+    qs = {
+        "rpcids": "ca0cne",
+        "source-path": f"/{a.location}/notebook/{nb}",
+        "bl": tok["cfb2h"],
+        "f.sid": tok["FdrFJe"],
+        "hl": "en",
+        **({"authuser": a.authuser} if a.authuser is not None else {}),
+    }
     raw = get(f"{host}/{a.location}/_/CloudNotebookLmUi/data/batchexecute?{urllib.parse.urlencode(qs)}", body)
-    payload = next((json.loads(e[2]) for line in raw.splitlines() if line.startswith("[[")
-                    for e in json.loads(line) if e[:2] == ["wrb.fr", "ca0cne"] and e[2]), None)
+    payload = next(
+        (
+            json.loads(e[2])
+            for line in raw.splitlines()
+            if line.startswith("[[")
+            for e in json.loads(line)
+            if e[:2] == ["wrb.fr", "ca0cne"] and e[2]
+        ),
+        None,
+    )
     if payload is None:
         raise RuntimeError("unexpected batchexecute response")
     (d / "audio-overview.json").write_text(json.dumps({"raw": payload}, indent=1))
@@ -159,23 +204,34 @@ def sync() -> None:
                 print(f"[{a.label}] {nb}: {e}", file=sys.stderr)
                 audio = None
             body = n.get("notebook", n)
-            index[name] = {"id": nb, "title": body.get("title"), "accounts": [a.label],
-                           "project": a.project, "location": a.location, "sources": len(body.get("sources", [])),
-                           "audio": audio and str(audio.relative_to(OUT)), "url": web_url(a, nb)}
+            index[name] = {
+                "id": nb,
+                "title": body.get("title"),
+                "accounts": [a.label],
+                "project": a.project,
+                "location": a.location,
+                "sources": len(body.get("sources", [])),
+                "audio": audio and str(audio.relative_to(OUT)),
+                "url": web_url(a, nb),
+            }
             print(f"  {body.get('title')}{'  [audio]' if audio else ''}", file=sys.stderr)
     rows = sorted(index.values(), key=lambda r: (r["title"] or "").lower())
-    (OUT / "index.json").write_text(json.dumps({"synced": datetime.now().isoformat(timespec="seconds"),
-                                                "notebooks": rows}, indent=2))
+    (OUT / "index.json").write_text(
+        json.dumps({"synced": datetime.now().isoformat(timespec="seconds"), "notebooks": rows}, indent=2)
+    )
     print(f"{len(rows)} notebooks -> {OUT}", file=sys.stderr)
 
 
 # --- create -------------------------------------------------------------------------------------
 
+
 def collect(paths: list[str]) -> list[Path]:
     files = []
     for p in map(Path, paths):
         if p.is_dir():
-            files += sorted(f for f in p.rglob("*") if f.is_file() and not any(s.startswith(".") for s in f.parts))
+            files += sorted(
+                f for f in p.rglob("*") if f.is_file() and not any(s.startswith(".") for s in f.relative_to(p).parts)
+            )
         elif p.is_file():
             files.append(p)
         else:
@@ -184,7 +240,9 @@ def collect(paths: list[str]) -> list[Path]:
 
 
 def create(a: Account, paths: list[str], title: str | None, focus: str | None, lang: str) -> None:
-    files = [f for f in collect(paths) if f.suffix[1:].lower() in MIME or print(f"skip (unsupported): {f}", file=sys.stderr)]
+    files = [
+        f for f in collect(paths) if f.suffix[1:].lower() in MIME or print(f"skip (unsupported): {f}", file=sys.stderr)
+    ]
     if not files:
         sys.exit("no supported files")
     if not title:
@@ -195,9 +253,17 @@ def create(a: Account, paths: list[str], title: str | None, focus: str | None, l
 
     ids = []
     for f in files:
-        r = api(a, "POST", f"upload/{a.base}/{nb}/sources:uploadFile", data=f.read_bytes(), headers={
-            "X-Goog-Upload-File-Name": f.name, "X-Goog-Upload-Protocol": "raw",
-            "Content-Type": MIME[f.suffix[1:].lower()]})
+        r = api(
+            a,
+            "POST",
+            f"upload/{a.base}/{nb}/sources:uploadFile",
+            data=f.read_bytes(),
+            headers={
+                "X-Goog-Upload-File-Name": f.name,
+                "X-Goog-Upload-Protocol": "raw",
+                "Content-Type": MIME[f.suffix[1:].lower()],
+            },
+        )
         ids.append(r["sourceId"]["id"])
         print(f"uploaded {f.name}", file=sys.stderr)
 
@@ -212,7 +278,9 @@ def create(a: Account, paths: list[str], title: str | None, focus: str | None, l
 
     opts = {"languageCode": lang, **({"episodeFocus": focus} if focus else {})}
     ao = api(a, "POST", f"{a.base}/{nb}/audioOverviews", {"generationOptions": opts})
-    print(f"audio overview: {ao.get('audioOverview', {}).get('status')} (next `nblm` run downloads it)", file=sys.stderr)
+    print(
+        f"audio overview: {ao.get('audioOverview', {}).get('status')} (next `nblm` run downloads it)", file=sys.stderr
+    )
     webbrowser.open(web_url(a, nb))
     print(json.dumps(api(a, "GET", f"{a.base}/{nb}"), indent=2))
 

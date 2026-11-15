@@ -1,0 +1,19 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # gitleaks scans history
+      # Installs the exact toolchain from mise.toml/mise.lock — same as local.
+      # mise-action runs `mise install`, so the postinstall hook did the frozen sync.
+      - uses: jdx/mise-action@v2
+        with: { cache: true }
+      # `check` is the prek hooks, gitleaks and the audit — one definition, run identically here.
+      - run: mise run check

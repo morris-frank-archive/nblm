@@ -1,0 +1,36 @@
+# mise is the single source of truth for the toolchain.
+# Exact resolved versions are recorded in mise.lock (committed).
+min_version = "2026.10.17" # refuse to run with an older mise
+
+[settings]
+lockfile = true # write mise.lock for reproducibility
+
+[tools]
+uv = "0.13"
+ruff = "0.17"
+# Fast-moving security tooling — churn is expected, so track latest.
+gitleaks = "latest"
+prek = "latest"        # fast Rust drop-in for pre-commit
+osv-scanner = "latest"
+# gcloud mints the per-account access tokens; it is expected on the machine
+# (signed in via `gcloud auth login`), not pinned here.
+
+[env]
+UV_PROJECT_ENVIRONMENT = ".venv" # keep the venv at repo root
+# Auto-load settings for every tool; both files are gitignored and
+# .env.example documents every key.
+_.file = [".env", ".env.local"]
+# Activate the venv so `nblm` is on PATH inside the repo.
+_.python.venv = { path = ".venv" }
+
+[hooks]
+# `mise install` is the cold start: after the tools, the deps (frozen) and the git hook.
+postinstall = ["uv sync --frozen", "prek install"]
+
+[tasks.check]
+description = "Everything CI runs — the definition of done"
+run = [
+  "prek run --all-files",
+  "gitleaks dir . --redact --verbose",
+  "osv-scanner scan --lockfile uv.lock",
+]
