@@ -1,0 +1,6 @@
+notebooks/
+accounts.toml
+mise.local.toml
+.venv/
+__pycache__/
+.DS_Store
