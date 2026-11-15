@@ -1,0 +1,8 @@
+# Copy to accounts.toml (gitignored). One [[account]] per Google identity; `nblm` syncs all of them
+# into one combined folder, and creates new notebooks with the first (or -a EMAIL).
+[[account]]
+email = "you@example.com"        # gcloud account (gcloud auth list); omit for the active one
+project = "123456789012"         # NotebookLM Enterprise project number
+location = "eu"                  # global | us | eu
+chrome_profile = "Profile 9"     # Chrome profile logged in as this user, for audio download
+authuser = 0                     # index of this account inside that Chrome profile
