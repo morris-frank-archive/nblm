@@ -498,6 +498,9 @@ def writeback(group: str, keys: list[str], audio: list[Path], names: dict, d: Pa
             item = {
                 "itemType": "audioRecording",
                 "title": title,
+                "creators": [
+                    {"creatorType": "performer", "name": "NotebookLM"}
+                ],  # performer: audioRecording's primary role
                 "abstractNote": "AI-generated NotebookLM audio overview, not a publication. Sources: see Related.",
                 "audioRecordingFormat": a.suffix.lstrip("."),
                 "label": "NotebookLM Enterprise",
