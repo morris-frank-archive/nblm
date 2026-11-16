@@ -43,10 +43,13 @@ after the sync.
   starts an audio overview and opens the notebook. A zotero.org item or collection link
   (or `zotero://select/...`) stands for its stored PDFs, uploaded as
   `KEY · Author Year · Title.pdf`.
-- **Audio back into Zotero.** When `[zotero]` is configured, sync attaches each audio
-  overview of a single-paper notebook to that paper as an "Audio" child attachment, as a
-  64 kbit/s AAC copy (macOS `afconvert`; about 11 MB instead of 65). Overviews of several
-  papers are reported, not attached. Only sources named with a Zotero key map back.
+- **Audio back into Zotero.** When `[zotero]` is configured, sync files each enterprise audio
+  overview as an Audio Recording item: its URL is the notebook, its children are the audio
+  (a 64 kbit/s AAC copy via macOS `afconvert`, about 11 MB instead of 65) and a speaker-labelled
+  transcript from `cappy recording transcribe`, and it is Related both ways to every paper the
+  notebook used. Needs `cappy` and the enterprise `share` list: the notebook is first shared
+  with those readers so the link opens for the team. Only sources named with a Zotero key
+  map back.
 
 The consumer side uses the web UI's undocumented `batchexecute` RPCs, so a Google release
 can break it without notice. It never deletes or edits a remote notebook. Both sides list

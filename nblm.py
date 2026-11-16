@@ -74,6 +74,7 @@ class Enterprise:
     email: str | None = None  # None = active gcloud account
     endpoint: str | None = None  # us|eu|global, default: location
     chrome_profile: str | None = None  # signed in as `email`, for audio; default: the first [[chrome]]
+    share: list[str] = field(default_factory=list)  # readers of every notebook filed in Zotero
 
     @property
     def label(self):
@@ -277,6 +278,15 @@ def ent_url(a: Enterprise, nb: str) -> str:
     return f"https://notebook.cloud.google.com/{a.location}/notebook/{nb}?project={a.project}"
 
 
+def share(a: Enterprise, nb: str) -> None:
+    """Make the notebook readable by `a.share`, so its link in Zotero opens for the team and not only
+    for its owner. The API shares with named accounts only (no link or domain sharing, v1alpha)."""
+    if not a.share:
+        raise RuntimeError(f"no share list for {a.label}: its notebook links would open only for the owner")
+    roles = [{"email": e, "role": "PROJECT_ROLE_READER"} for e in a.share]
+    api(a, "POST", f"{a.base}/{nb}:share", {"accountAndRoles": roles, "notifyViaEmail": False})
+
+
 def ent_session(a: Enterprise) -> Session:
     """The enterprise web app, for audio: the API has no audio GET. Its artifact RPC is ca0cne, not
     the consumer gArtLc (observed 2026-11-16)."""
@@ -328,7 +338,9 @@ def sync_enterprise(a: Enterprise, index: dict) -> None:
             names = {art[0]: art[1] for art in arts}
             try:
                 r["zotero"] = [{"key": k, "url": zotero_url(group, k)} for k in keys]
-                writeback(group, keys, audio, names, d, r["url"])
+                if keys and audio:
+                    share(a, nb)
+                    writeback(group, keys, audio, names, d, r["url"])
             except (RuntimeError, OSError) as e:
                 print(f"  {title}: zotero: {e}", file=sys.stderr)
 
@@ -418,77 +430,96 @@ def compact(src: Path) -> Path:
     return dst
 
 
+def transcript(a: Path) -> Path:
+    """Speaker-labelled Markdown transcript via cappy (OpenRouter), with its provenance frontmatter."""
+    dst = a.with_name(f"{a.stem}.transcript.md")
+    if not dst.exists():
+        out = subprocess.run(["cappy", "recording", "transcribe", str(a)], check=True, capture_output=True, text=True)
+        dst.write_text(out.stdout)
+    return dst
+
+
+def upload(g: str, parent: str, title: str, f: Path, fname: str, ctype: str) -> str:
+    """Attach `f` under `parent` unless a child with this filename already holds a file; a child
+    left without one by an interrupted run is reused, not duplicated."""
+    kids = {c["data"].get("filename"): c["data"] for c in zot("GET", f"{g}/items/{parent}/children")}
+    if (k := kids.get(fname)) and k.get("md5"):
+        return k["key"]
+    if not (ak := k and k["key"]):
+        att = {"itemType": "attachment", "parentItem": parent, "linkMode": "imported_file", "title": title}
+        r = zot("POST", f"{g}/items", [{**att, "contentType": ctype, "filename": fname, "tags": []}])
+        if not (ak := (r.get("success") or {}).get("0")):
+            raise RuntimeError(f"create attachment: {r.get('failed')}")
+    data, form = f.read_bytes(), {"Content-Type": FORM.split(";")[0], "If-None-Match": "*"}
+    md5 = hashlib.md5(data, usedforsecurity=False).hexdigest()  # Zotero asks for md5
+    meta = {"md5": md5, "filename": fname, "filesize": len(data), "mtime": int(f.stat().st_mtime * 1000)}
+    auth = zot("POST", f"{g}/items/{ak}/file", data=urllib.parse.urlencode(meta).encode(), headers=form)
+    if not auth.get("exists"):
+        up = auth["prefix"].encode() + data + auth["suffix"].encode()
+        with urlopen(Request(auth["url"], data=up, headers={"Content-Type": auth["contentType"]}), timeout=600):
+            pass
+        zot("POST", f"{g}/items/{ak}/file", data=f"upload={auth['uploadKey']}".encode(), headers=form, raw=True)
+    return ak
+
+
+def relate(g: str, key: str, other: str) -> None:
+    """Add `other` to `key`'s Related list. Zotero shows a relation only from the side that holds it,
+    so callers relate both ways (the desktop client does the same)."""
+    item = zot("GET", f"{g}/items/{key}")
+    rel = dict(item["data"].get("relations") or {})
+    cur = rel.get("dc:relation", [])
+    cur = [cur] if isinstance(cur, str) else cur
+    if (uri := f"http://zotero.org{g}/items/{other}") in cur:
+        return
+    rel["dc:relation"] = [*cur, uri]
+    hdr = {"If-Unmodified-Since-Version": str(item["version"])}
+    zot("PATCH", f"{g}/items/{key}", {"relations": rel}, headers=hdr, raw=True)
+
+
 def writeback(group: str, keys: list[str], audio: list[Path], names: dict, d: Path, nb_url: str) -> None:
-    """Attach each audio overview to the paper it covers, as a child "Audio" attachment (the team's
-    convention, e.g. item 28WYXIS4). Only for single-paper notebooks: an overview of several papers
-    belongs to none of them alone, so it is reported, not filed."""
+    """File each audio overview as its own Zotero item: an "Audio Recording" whose URL is the notebook,
+    holding the audio and its transcript, and Related both ways to every paper the notebook used. One
+    copy serves any number of papers. zotero.json maps audio file -> recording key, and a recording is
+    marked complete only once every step landed, so an interrupted run resumes instead of duplicating."""
     if not keys or not audio:
         return
-    if len(keys) > 1:
-        print(f"  zotero: {len(audio)} audio over {len(keys)} papers, not attached", file=sys.stderr)
-        return
+    if not shutil.which("cappy"):
+        raise RuntimeError("cappy is not installed; it writes the transcripts (see the cappy skill)")
     done_f = d / "zotero.json"
     done = json.loads(done_f.read_text()) if done_f.exists() else {}
-    g, key = f"/groups/{group}", keys[0]
-    kids = [c["data"] for c in zot("GET", f"{g}/items/{key}/children")]
-    have = {c.get("filename") for c in kids if c.get("md5")}  # attachments whose file arrived
-    orphans = {c.get("filename"): c["key"] for c in kids if c.get("linkMode") == "imported_file" and not c.get("md5")}
+    g = f"/groups/{group}"
     for src in audio:
-        if src.name in done:
+        if (rec := done.get(src.name)) and rec.get("complete"):
             continue
         title = names.get(src.stem) or src.stem
         a = compact(src)
-        fname = re.sub(r"\W+", "_", title).strip("_")[:100] + a.suffix
-        if fname in have:
-            continue
-        ctype = {".m4a": "audio/x-m4a", ".wav": "audio/wav", ".mp3": "audio/mpeg"}.get(
-            a.suffix, "application/octet-stream"
-        )
-        note = (
-            f'<p>NotebookLM audio overview “{title}”, generated from this paper in <a href="{nb_url}">{nb_url}</a>.</p>'
-        )
-        att = {
-            "itemType": "attachment",
-            "parentItem": key,
-            "linkMode": "imported_file",
-            "title": "Audio",
-            "contentType": ctype,
-            "filename": fname,
-            "note": note,
-            "tags": [],
-        }
-        if not (ak := orphans.get(fname)):  # retry a previous run's upload that never finished
-            r = zot("POST", f"{g}/items", [att])
-            if not (ak := (r.get("success") or {}).get("0")):
-                raise RuntimeError(f"create attachment: {r.get('failed')}")
-        data = a.read_bytes()
-        auth = zot(
-            "POST",
-            f"{g}/items/{ak}/file",
-            data=urllib.parse.urlencode(
-                {
-                    "md5": hashlib.md5(data, usedforsecurity=False).hexdigest(),  # Zotero asks for md5
-                    "filename": fname,
-                    "filesize": len(data),
-                    "mtime": int(a.stat().st_mtime * 1000),
-                }
-            ).encode(),
-            headers={"Content-Type": FORM.split(";")[0], "If-None-Match": "*"},
-        )
-        if not auth.get("exists"):
-            up = auth["prefix"].encode() + data + auth["suffix"].encode()
-            with urlopen(Request(auth["url"], data=up, headers={"Content-Type": auth["contentType"]}), timeout=600):
-                pass
-            zot(
-                "POST",
-                f"{g}/items/{ak}/file",
-                data=f"upload={auth['uploadKey']}".encode(),
-                headers={"Content-Type": FORM.split(";")[0], "If-None-Match": "*"},
-                raw=True,
-            )
-        done[src.name] = ak
+        tx = transcript(a)
+        if not (rk := (rec or {}).get("key")):
+            item = {
+                "itemType": "audioRecording",
+                "title": title,
+                "abstractNote": "AI-generated NotebookLM audio overview, not a publication. Sources: see Related.",
+                "audioRecordingFormat": a.suffix.lstrip("."),
+                "label": "NotebookLM Enterprise",
+                "date": time.strftime("%Y-%m-%d", time.localtime(src.stat().st_mtime)),
+                "url": nb_url,
+                "tags": [],
+            }
+            r = zot("POST", f"{g}/items", [item])
+            if not (rk := (r.get("success") or {}).get("0")):
+                raise RuntimeError(f"create recording: {r.get('failed')}")
+            done[src.name] = {"key": rk}
+            done_f.write_text(json.dumps(done, indent=1))
+        stem = re.sub(r"\W+", "_", title).strip("_")[:100]
+        ctype = {".m4a": "audio/x-m4a", ".wav": "audio/wav", ".mp3": "audio/mpeg"}.get(a.suffix, "audio/mpeg")
+        upload(g, rk, "Audio", a, stem + a.suffix, ctype)
+        upload(g, rk, "Transcript", tx, stem + ".md", "text/markdown")
+        for k in keys:
+            relate(g, rk, k)
+            relate(g, k, rk)
+        done[src.name] = {"key": rk, "complete": True}
         done_f.write_text(json.dumps(done, indent=1))
-        print(f"  zotero: attached {fname} to {key} as {ak}", file=sys.stderr)
+        print(f"  zotero: filed “{title}” as {rk}, related to {', '.join(keys)}", file=sys.stderr)
 
 
 # --- sync ---------------------------------------------------------------------------------------
@@ -575,6 +606,8 @@ def create(a: Enterprise, paths: list[str], title: str | None, focus: str | None
         )
     nb = api(a, "POST", a.base, {"title": title})["notebookId"]
     print(f"[{a.label}] notebook {nb} ({title})", file=sys.stderr)
+    if a.share:
+        share(a, nb)
 
     ids = []
     for f in files:
