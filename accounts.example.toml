@@ -1,8 +1,14 @@
-# Copy to accounts.toml (gitignored). One [[account]] per Google identity; `nblm` syncs all of them
-# into one combined folder, and creates new notebooks with the first (or -a EMAIL).
-[[account]]
+# Copy to accounts.toml (gitignored). `nblm` syncs every account below into one combined folder.
+
+# A Chrome profile: every Google account in its account switcher is synced from
+# notebook.google.com, using that profile's cookies. Accounts are discovered, not listed.
+[[chrome]]
+profile = "Profile 9"            # dir under ~/Library/Application Support/Google/Chrome
+skip = []                        # emails in the switcher not to sync
+
+# NotebookLM Enterprise (optional): synced as metadata; new notebooks (`nblm PATH`) go to the
+# first one, or the one named by -a EMAIL.
+[[enterprise]]
 email = "you@example.com"        # gcloud account (gcloud auth list); omit for the active one
 project = "123456789012"         # NotebookLM Enterprise project number
 location = "eu"                  # global | us | eu
-chrome_profile = "Profile 9"     # Chrome profile logged in as this user, for audio download
-authuser = 0                     # index of this account inside that Chrome profile

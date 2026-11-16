@@ -1,13 +1,17 @@
-"""nblm: sync NotebookLM Enterprise notebooks across accounts, optionally create one from files.
+"""nblm: sync NotebookLM notebooks from every signed-in account into one folder; create one from files.
 
   nblm                        sync every account's notebooks into one combined folder
   nblm PATH [PATH ...]        sync, then create a notebook from the files (a folder = all its files)
        [-t TITLE] [-f EPISODE_FOCUS] [-l LANG] [-a ACCOUNT]
 
-Accounts: accounts.toml next to this file (see accounts.example.toml), or $NBLM_ACCOUNTS.
-Without it: the active gcloud account with $NOTEBOOKLM_PROJECT_NUMBER / $NOTEBOOKLM_LOCATION.
-Output:   $NBLM_OUT (default ./notebooks next to this file): <notebook-id>/ + index.json.
-API is Pre-GA (v1alpha); audio download uses the web UI's undocumented batchexecute RPC.
+Two kinds of account, both in accounts.toml next to this file (see accounts.example.toml):
+  [[chrome]]      a Chrome profile; every Google account in its account switcher is synced from
+                  notebook.google.com (consumer NotebookLM / Gemini Notebook) with its cookies
+  [[enterprise]]  a gcloud account + project on the NotebookLM Enterprise API (v1alpha, Pre-GA);
+                  new notebooks are created here
+Without accounts.toml: Chrome profile $NOTEBOOKLM_CHROME_PROFILE, plus the active gcloud account on
+$NOTEBOOKLM_PROJECT_NUMBER / $NOTEBOOKLM_LOCATION when that is set.
+Output: $NBLM_OUT (default ./notebooks next to this file): <notebook-id>/ + index.json.
 """
 
 import argparse
@@ -19,8 +23,9 @@ import sys
 import time
 import tomllib
 import urllib.parse
+import urllib.request
 import webbrowser
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cache
 from pathlib import Path
@@ -29,6 +34,9 @@ from urllib.request import Request, urlopen
 
 HERE = Path(__file__).resolve().parent
 OUT = Path(os.environ.get("NBLM_OUT", HERE / "notebooks"))
+WEB = "https://notebook.google.com"
+UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140 Safari/537.36"
+MAX_AUTHUSER = 10  # Google caps signed-in accounts per browser profile at 10
 MIME = {
     "pdf": "application/pdf",
     "txt": "text/plain",
@@ -48,50 +56,190 @@ MIME = {
     "jpg": "image/jpeg",
     "jpeg": "image/jpeg",
 }
-AUDIO_EXT = {"audio/wav": ".wav", "audio/mp4": ".m4a", "audio/mpeg": ".mp3"}
+
+
+# --- accounts -----------------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
-class Account:
+class Enterprise:
     project: str
     location: str = "global"
     email: str | None = None  # None = active gcloud account
     endpoint: str | None = None  # us|eu|global, default: location
-    chrome_profile: str = "Default"  # Chrome profile dir logged in as this user (audio download)
-    authuser: int | None = None  # Google account index inside that Chrome profile
 
     @property
     def label(self):
-        return self.email or "active"
+        return self.email or "active gcloud account"
 
     @property
     def base(self):
         return f"v1alpha/projects/{self.project}/locations/{self.location}/notebooks"
 
 
-def accounts() -> list[Account]:
+@dataclass(frozen=True)
+class Chrome:
+    profile: str = "Default"  # dir under ~/Library/Application Support/Google/Chrome
+    skip: list[str] = field(default_factory=list)  # emails in the switcher not to sync
+
+
+def load() -> tuple[list[Chrome], list[Enterprise]]:
     f = Path(os.environ.get("NBLM_ACCOUNTS", HERE / "accounts.toml"))
     if f.exists():
-        return [Account(**a) for a in tomllib.loads(f.read_text())["account"]]
-    if not (p := os.environ.get("NOTEBOOKLM_PROJECT_NUMBER")):
-        sys.exit(f"no {f} and no NOTEBOOKLM_PROJECT_NUMBER")
-    return [
-        Account(
-            p,
-            os.environ.get("NOTEBOOKLM_LOCATION", "global"),
-            endpoint=os.environ.get("NOTEBOOKLM_ENDPOINT_LOCATION"),
-            chrome_profile=os.environ.get("NOTEBOOKLM_CHROME_PROFILE", "Default"),
-        )
-    ]
+        cfg = tomllib.loads(f.read_text())
+        return [Chrome(**c) for c in cfg.get("chrome", [])], [Enterprise(**e) for e in cfg.get("enterprise", [])]
+    chrome = [Chrome(os.environ.get("NOTEBOOKLM_CHROME_PROFILE", "Default"))]
+    ent = []
+    if p := os.environ.get("NOTEBOOKLM_PROJECT_NUMBER"):
+        loc = os.environ.get("NOTEBOOKLM_LOCATION", "global")
+        ent.append(Enterprise(p, loc, endpoint=os.environ.get("NOTEBOOKLM_ENDPOINT_LOCATION")))
+    return chrome, ent
+
+
+# --- web: notebook.google.com through Chrome's cookies -------------------------------------------
+# The web UI's undocumented batchexecute RPCs (LabsTailwindOrchestrationService); can break without
+# notice. Payload layouts below were observed on 2026-11-16 (bl boq_cloud-ml-notebooklm-ui-unified).
 
 
 @cache
-def token(a: Account) -> str:
+def cookies(profile: str, host: str) -> str:
+    from pycookiecheat import chrome_cookies
+
+    jar = Path.home() / "Library/Application Support/Google/Chrome" / profile / "Cookies"
+    return "; ".join(f"{k}={v}" for k, v in chrome_cookies(f"https://{host}/", cookie_file=str(jar)).items())
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None
+
+
+_opener = urllib.request.build_opener(_NoRedirect)
+
+
+@dataclass
+class Session:
+    profile: str
+    authuser: str  # switcher index; valid for this run (lh3 media hops accept the index, not the email)
+    email: str = ""
+    tok: dict = field(default_factory=dict)
+
+    def get(self, url: str, data: bytes | None = None, ctype: str | None = None) -> bytes:
+        """Follow redirects by hand: audio hops notebook -> lh3.googleusercontent -> lh3.google ->
+        drum.usercontent, and each host needs its own cookies plus the account index."""
+        for _ in range(8):
+            host = urllib.parse.urlsplit(url).hostname or ""
+            if host == "accounts.google.com":
+                raise RuntimeError("signed out; open notebook.google.com in Chrome to sign in again")
+            if host.endswith(".google.com") and host != "notebook.google.com" and "authuser=" not in url:
+                url += ("&" if "?" in url else "?") + f"authuser={self.authuser}"
+            h = {"Cookie": cookies(self.profile, host), "User-Agent": UA, "X-Same-Domain": "1", "Origin": WEB}
+            if ctype:
+                h["Content-Type"] = ctype
+            try:
+                with _opener.open(Request(url, data=data, headers=h)) as r:
+                    return r.read()
+            except HTTPError as e:
+                if e.code not in (301, 302, 303, 307, 308) or not e.headers.get("Location"):
+                    raise
+                url = urllib.parse.urljoin(url, e.headers["Location"])
+                data = data if e.code in (307, 308) else None
+        raise RuntimeError("too many redirects")
+
+    def open(self) -> "Session":
+        html = self.get(f"{WEB}/?authuser={urllib.parse.quote(self.authuser)}").decode()
+        self.tok = {k: (m.group(1) if (m := re.search(rf'"{k}":"([^"]*)"', html)) else "") for k in TOKENS}
+        if not self.tok["SNlM0e"]:
+            raise RuntimeError("no session token in page")
+        self.email = self.tok["oPEP7c"]
+        return self
+
+    def rpc(self, rpcid: str, inner: list):
+        body = urllib.parse.urlencode(
+            {"f.req": json.dumps([[[rpcid, json.dumps(inner), None, "generic"]]]), "at": self.tok["SNlM0e"]}
+        ).encode()
+        qs = urllib.parse.urlencode(
+            {"rpcids": rpcid, "source-path": "/", "bl": self.tok["cfb2h"], "f.sid": self.tok["FdrFJe"]}
+            | {"hl": "en", "authuser": self.authuser}
+        )
+        raw = self.get(f"{WEB}/_/LabsTailwindUi/data/batchexecute?{qs}", body, FORM).decode()
+        for e in json.loads(raw.split("\n", 1)[1]):  # strip the )]}' guard line
+            if e[:2] == ["wrb.fr", rpcid]:
+                if e[2] is None:
+                    raise RuntimeError(f"{rpcid}: status {e[5]}")
+                return json.loads(e[2])
+        raise RuntimeError(f"{rpcid}: unexpected response")
+
+
+TOKENS = ("SNlM0e", "cfb2h", "FdrFJe", "oPEP7c")  # csrf, build label, session id, signed-in email
+FORM = "application/x-www-form-urlencoded;charset=UTF-8"
+
+
+def discover(c: Chrome) -> list[Session]:
+    """Every account in the profile's switcher: authuser 0, 1, ... until an index falls back to a
+    seen account (Google serves authuser 0 for an unused index)."""
+    found, seen = [], set()
+    for i in range(MAX_AUTHUSER):
+        try:
+            s = Session(c.profile, str(i)).open()
+        except RuntimeError as e:  # one signed-out account must not hide the ones after it
+            print(f"[chrome {c.profile} #{i}] skipped: {e}", file=sys.stderr)
+            continue
+        if s.email in seen:
+            break
+        seen.add(s.email)
+        if s.email not in c.skip:
+            found.append(s)
+    return found
+
+
+def web_audio(s: Session, art: list, d: Path) -> Path | None:
+    # art: [id, title, type (1 = audio), sources, status (3 = ready), _, [_, opts, url, url, _, [[url, kind, mime]...]]]
+    if art[2] != 1 or art[4] != 3 or len(art) < 7 or not isinstance(art[6], list):
+        return None
+    media = art[6][5] if len(art[6]) > 5 and isinstance(art[6][5], list) else []
+    url = next((m[0] for m in media if len(m) > 2 and m[2] == "audio/mp4"), None)
+    if not url:
+        return None
+    dest = d / f"{art[0]}.m4a"
+    if not dest.exists():
+        dest.write_bytes(s.get(url))
+    return dest
+
+
+def sync_web(s: Session, index: dict) -> None:
+    nbs = (s.rpc("wXbhsf", [None, 1, None, [2]]) or [None])[0] or []
+    print(f"[{s.email}] {len(nbs)} notebooks", file=sys.stderr)
+    for n in nbs:
+        # n: [title, sources [[[id], name, meta, ...]], id, emoji, _, meta, ...]
+        title, sources, nb = n[0], n[1] or [], n[2]
+        if nb in index:
+            index[nb]["accounts"].append(s.email)
+            continue
+        d = OUT / nb
+        d.mkdir(exist_ok=True)
+        (d / "notebook.json").write_text(json.dumps({"raw": n}, indent=1, ensure_ascii=False))
+        audio = []
+        try:
+            arts = (s.rpc("gArtLc", [[2], nb, 'NOT artifact.status = "ARTIFACT_STATUS_SUGGESTED"']) or [None])[0] or []
+            (d / "artifacts.json").write_text(json.dumps({"raw": arts}, indent=1, ensure_ascii=False))
+            audio = [p for a in arts if (p := web_audio(s, a, d))]
+        except (RuntimeError, OSError) as e:
+            print(f"  {title}: artifacts: {e}", file=sys.stderr)
+        index[nb] = row(nb, title, s.email, "web", len(sources), audio, f"{WEB}/notebook/{nb}?authuser={s.email}")
+        print(f"  {title}{f'  [{len(audio)} audio]' if audio else ''}", file=sys.stderr)
+
+
+# --- enterprise: NotebookLM Enterprise API ---------------------------------------------------------
+
+
+@cache
+def token(a: Enterprise) -> str:
     cmd = ["gcloud", "auth", "print-access-token", *([f"--account={a.email}"] if a.email else [])]
     return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout.strip()
 
 
-def api(a: Account, method: str, path: str, body=None, data: bytes | None = None, headers=None):
+def api(a: Enterprise, method: str, path: str, body=None, data: bytes | None = None, headers=None):
     h = {"Authorization": f"Bearer {token(a)}", **(headers or {})}
     if body is not None:
         data, h["Content-Type"] = json.dumps(body).encode(), "application/json"
@@ -103,126 +251,78 @@ def api(a: Account, method: str, path: str, body=None, data: bytes | None = None
         raise RuntimeError(f"{method} {path}: {e.code} {e.read().decode()[:400]}") from None
 
 
-def web_url(a: Account, nb: str) -> str:
-    q = {"project": a.project, **({"authuser": a.authuser} if a.authuser is not None else {})}
-    return f"https://notebook.cloud.google.com/{a.location}/notebook/{nb}?{urllib.parse.urlencode(q)}"
+def ent_url(a: Enterprise, nb: str) -> str:
+    return f"https://notebook.cloud.google.com/{a.location}/notebook/{nb}?project={a.project}"
+
+
+def sync_enterprise(a: Enterprise, index: dict) -> None:
+    # The API has no audio GET, and the enterprise web RPCs refuse cookie auth (status 16, 2026-11-16),
+    # so enterprise sync is metadata only.
+    nbs, page = [], ""
+    while True:
+        r = api(a, "GET", f"{a.base}:listRecentlyViewed?pageSize=500" + (f"&pageToken={page}" if page else ""))
+        nbs += r.get("notebooks", [])
+        if not (page := r.get("nextPageToken")):
+            break
+    print(f"[{a.label} · {a.project}] {len(nbs)} enterprise notebooks", file=sys.stderr)
+    for n in nbs:
+        nb = n["notebookId"]
+        if nb in index:
+            index[nb]["accounts"].append(a.label)
+            continue
+        try:
+            n = api(a, "GET", f"{a.base}/{nb}")
+        except RuntimeError as e:
+            print(f"  {nb}: {e}", file=sys.stderr)
+        (OUT / nb).mkdir(exist_ok=True)
+        (OUT / nb / "notebook.json").write_text(json.dumps(n, indent=2, ensure_ascii=False))
+        body = n.get("notebook", n)
+        index[nb] = row(nb, body.get("title"), a.label, "enterprise", len(body.get("sources", [])), [], ent_url(a, nb))
+        print(f"  {body.get('title')}", file=sys.stderr)
 
 
 # --- sync ---------------------------------------------------------------------------------------
 
 
-def list_notebooks(a: Account) -> list[dict]:
-    out, page = [], ""
-    while True:
-        r = api(a, "GET", f"{a.base}:listRecentlyViewed?pageSize=500" + (f"&pageToken={page}" if page else ""))
-        out += r.get("notebooks", [])
-        if not (page := r.get("nextPageToken")):
-            return out
-
-
-def fetch_audio(a: Account, nb: str, d: Path) -> Path | None:
-    """Audio overview via the web UI's batchexecute RPC (ca0cne) with Chrome cookies; may break."""
-    from pycookiecheat import chrome_cookies
-
-    page = web_url(a, nb)
-    jar = Path.home() / "Library/Application Support/Google/Chrome" / a.chrome_profile / "Cookies"
-    cookie = "; ".join(f"{k}={v}" for k, v in chrome_cookies(page, cookie_file=str(jar)).items())
-    host = "https://notebook.cloud.google.com"
-
-    def get(url, data=None):
-        h = {"Cookie": cookie, "User-Agent": "Mozilla/5.0", "X-Same-Domain": "1", "Origin": host}
-        if data:
-            h["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8"
-        with urlopen(Request(url, data=data, headers=h)) as r:
-            return r.read().decode()
-
-    html = get(page)
-    tok = {
-        k: (m.group(1) if (m := re.search(rf'"{k}":"([^"]+)"', html)) else None) for k in ("SNlM0e", "cfb2h", "FdrFJe")
+def row(nb, title, account, backend, sources, audio, url) -> dict:
+    return {
+        "id": nb,
+        "title": title,
+        "accounts": [account],
+        "backend": backend,
+        "sources": sources,
+        "audio": [str(p.relative_to(OUT)) for p in audio],
+        "url": url,
     }
-    if not tok["SNlM0e"]:
-        raise RuntimeError(f"no web session for {a.label} in Chrome '{a.chrome_profile}'")
-    inner = json.dumps([[2], nb, {"70000": f"projects/{a.project}/locations/{a.location}/notebooks/{nb}"}])
-    body = urllib.parse.urlencode(
-        {"f.req": json.dumps([[["ca0cne", inner, None, "generic"]]]), "at": tok["SNlM0e"]}
-    ).encode()
-    qs = {
-        "rpcids": "ca0cne",
-        "source-path": f"/{a.location}/notebook/{nb}",
-        "bl": tok["cfb2h"],
-        "f.sid": tok["FdrFJe"],
-        "hl": "en",
-        **({"authuser": a.authuser} if a.authuser is not None else {}),
-    }
-    raw = get(f"{host}/{a.location}/_/CloudNotebookLmUi/data/batchexecute?{urllib.parse.urlencode(qs)}", body)
-    payload = next(
-        (
-            json.loads(e[2])
-            for line in raw.splitlines()
-            if line.startswith("[[")
-            for e in json.loads(line)
-            if e[:2] == ["wrb.fr", "ca0cne"] and e[2]
-        ),
-        None,
-    )
-    if payload is None:
-        raise RuntimeError("unexpected batchexecute response")
-    (d / "audio-overview.json").write_text(json.dumps({"raw": payload}, indent=1))
-    # Positional layout observed 2026-11-06: [id, title, ?, sources, type?, ?, [?, [.., lang], url, ...]]
-    for art in payload[0] or []:
-        meta = art[6] if len(art) > 6 and isinstance(art[6], list) else []
-        if url := next((x for x in meta if isinstance(x, str) and x.startswith("https://")), None):
-            with urlopen(url) as r:
-                dest = d / f"{art[0]}{AUDIO_EXT.get(r.headers.get('Content-Type', ''), '.bin')}"
-                dest.write_bytes(r.read())
-            return dest
-    return None
 
 
 def sync() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
-    index: dict[str, dict] = {}  # keyed by resource name: a notebook shared across accounts appears once
-    for a in accounts():
+    index: dict[str, dict] = {}  # keyed by notebook id: one shared with several accounts appears once
+    chrome, ent = load()
+    for c in chrome:
         try:
-            nbs = list_notebooks(a)
-        except (RuntimeError, subprocess.CalledProcessError) as e:
-            print(f"[{a.label}] skipped: {e}", file=sys.stderr)
+            sessions = discover(c)
+        except Exception as e:  # e.g. no such Chrome profile, Keychain access refused
+            print(f"[chrome {c.profile}] skipped: {e}", file=sys.stderr)
             continue
-        print(f"[{a.label}] {len(nbs)} notebooks", file=sys.stderr)
-        for n in nbs:
-            if (name := n["name"]) in index:
-                index[name]["accounts"].append(a.label)
-                continue
-            nb, d = n["notebookId"], OUT / n["notebookId"]
-            d.mkdir(exist_ok=True)
+        for s in sessions:
             try:
-                n = api(a, "GET", f"{a.base}/{nb}")
-                (d / "notebook.json").write_text(json.dumps(n, indent=2))
-                audio = next((p for p in d.iterdir() if p.suffix in (".wav", ".m4a", ".mp3")), None)
-                audio = audio or fetch_audio(a, nb, d)
-            except Exception as e:  # one bad notebook or a missing web session must not stop the sync
-                print(f"[{a.label}] {nb}: {e}", file=sys.stderr)
-                audio = None
-            body = n.get("notebook", n)
-            index[name] = {
-                "id": nb,
-                "title": body.get("title"),
-                "accounts": [a.label],
-                "project": a.project,
-                "location": a.location,
-                "sources": len(body.get("sources", [])),
-                "audio": audio and str(audio.relative_to(OUT)),
-                "url": web_url(a, nb),
-            }
-            print(f"  {body.get('title')}{'  [audio]' if audio else ''}", file=sys.stderr)
+                sync_web(s, index)
+            except (RuntimeError, OSError) as e:
+                print(f"[{s.email}] skipped: {e}", file=sys.stderr)
+    for a in ent:
+        try:
+            sync_enterprise(a, index)
+        except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
+            print(f"[{a.label}] skipped: {e}", file=sys.stderr)
     rows = sorted(index.values(), key=lambda r: (r["title"] or "").lower())
-    (OUT / "index.json").write_text(
-        json.dumps({"synced": datetime.now().isoformat(timespec="seconds"), "notebooks": rows}, indent=2)
-    )
+    stamp = datetime.now().isoformat(timespec="seconds")
+    (OUT / "index.json").write_text(json.dumps({"synced": stamp, "notebooks": rows}, indent=2, ensure_ascii=False))
     print(f"{len(rows)} notebooks -> {OUT}", file=sys.stderr)
 
 
-# --- create -------------------------------------------------------------------------------------
+# --- create (enterprise API) --------------------------------------------------------------------
 
 
 def collect(paths: list[str]) -> list[Path]:
@@ -239,7 +339,7 @@ def collect(paths: list[str]) -> list[Path]:
     return files
 
 
-def create(a: Account, paths: list[str], title: str | None, focus: str | None, lang: str) -> None:
+def create(a: Enterprise, paths: list[str], title: str | None, focus: str | None, lang: str) -> None:
     files = [
         f for f in collect(paths) if f.suffix[1:].lower() in MIME or print(f"skip (unsupported): {f}", file=sys.stderr)
     ]
@@ -278,10 +378,8 @@ def create(a: Account, paths: list[str], title: str | None, focus: str | None, l
 
     opts = {"languageCode": lang, **({"episodeFocus": focus} if focus else {})}
     ao = api(a, "POST", f"{a.base}/{nb}/audioOverviews", {"generationOptions": opts})
-    print(
-        f"audio overview: {ao.get('audioOverview', {}).get('status')} (next `nblm` run downloads it)", file=sys.stderr
-    )
-    webbrowser.open(web_url(a, nb))
+    print(f"audio overview: {ao.get('audioOverview', {}).get('status')}", file=sys.stderr)
+    webbrowser.open(ent_url(a, nb))
     print(json.dumps(api(a, "GET", f"{a.base}/{nb}"), indent=2))
 
 
@@ -291,14 +389,14 @@ def main() -> None:
     ap.add_argument("-t", "--title")
     ap.add_argument("-f", "--focus", help="audio overview episode focus")
     ap.add_argument("-l", "--lang", default="en")
-    ap.add_argument("-a", "--account", help="email of the account that creates the notebook (default: first)")
+    ap.add_argument("-a", "--account", help="email of the enterprise account that creates it (default: first)")
     args = ap.parse_args()
     sync()
     if args.paths:
-        accs = accounts()
-        a = next((x for x in accs if x.email == args.account), None) if args.account else accs[0]
+        ent = load()[1]
+        a = next((x for x in ent if x.email == args.account), None) if args.account else (ent or [None])[0]
         if not a:
-            sys.exit(f"unknown account: {args.account}")
+            sys.exit(f"no enterprise account{f' {args.account}' if args.account else ''} to create the notebook in")
         create(a, args.paths, args.title, args.focus, args.lang)
 
 
