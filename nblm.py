@@ -137,7 +137,7 @@ class Session:
             if ctype:
                 h["Content-Type"] = ctype
             try:
-                with _opener.open(Request(url, data=data, headers=h)) as r:
+                with _opener.open(Request(url, data=data, headers=h), timeout=120) as r:
                     return r.read()
             except HTTPError as e:
                 if e.code not in (301, 302, 303, 307, 308) or not e.headers.get("Location"):
@@ -245,7 +245,7 @@ def api(a: Enterprise, method: str, path: str, body=None, data: bytes | None = N
         data, h["Content-Type"] = json.dumps(body).encode(), "application/json"
     url = f"https://{a.endpoint or a.location}-discoveryengine.googleapis.com/{path}"
     try:
-        with urlopen(Request(url, data=data, method=method, headers=h)) as r:
+        with urlopen(Request(url, data=data, method=method, headers=h), timeout=120) as r:
             return json.loads(r.read() or b"{}")
     except HTTPError as e:
         raise RuntimeError(f"{method} {path}: {e.code} {e.read().decode()[:400]}") from None
