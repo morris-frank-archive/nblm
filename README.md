@@ -35,12 +35,18 @@ after the sync.
 - **One combined folder.** Each notebook gets `notebook.json`, `artifacts.json` and its
   audio overviews (`.m4a`); `index.json` lists them all. A notebook visible to several
   accounts appears once, listing all of them. Audio already on disk is not fetched again.
-- **NotebookLM Enterprise.** Enterprise accounts are synced through the official API
-  (`v1alpha`, Pre-GA), as metadata only: the API has no audio GET, and the enterprise web
-  RPCs refuse cookie auth.
-- **Create from files.** Uploads the given files to the first enterprise account (a folder
-  means all its files, recursively, skipping dotfiles), waits for processing, starts an
-  audio overview and opens the notebook.
+- **NotebookLM Enterprise.** Notebooks are listed through the official API (`v1alpha`,
+  Pre-GA); their audio comes from the enterprise web app with the Chrome profile's cookies,
+  since the API has no audio GET. Enterprise audio is WAV, about 65 MB for 20 minutes.
+- **Create from files or Zotero.** Uploads the given files to the first enterprise account
+  (a folder means all its files, recursively, skipping dotfiles), waits for processing,
+  starts an audio overview and opens the notebook. A zotero.org item or collection link
+  (or `zotero://select/...`) stands for its stored PDFs, uploaded as
+  `KEY · Author Year · Title.pdf`.
+- **Audio back into Zotero.** When `[zotero]` is configured, sync attaches each audio
+  overview of a single-paper notebook to that paper as an "Audio" child attachment, as a
+  64 kbit/s AAC copy (macOS `afconvert`; about 11 MB instead of 65). Overviews of several
+  papers are reported, not attached. Only sources named with a Zotero key map back.
 
 The consumer side uses the web UI's undocumented `batchexecute` RPCs, so a Google release
 can break it without notice. It never deletes or edits a remote notebook. Both sides list
@@ -61,7 +67,7 @@ mise install
 | Command | Does |
 |---|---|
 | `nblm` | sync every account into `notebooks/` |
-| `nblm PATH [PATH ...]` | sync, then create a notebook from the files |
+| `nblm PATH [PATH ...]` | sync, then create a notebook from the files or Zotero links |
 | `-t TITLE` | notebook title (default: the folder or file name) |
 | `-f FOCUS` | audio overview episode focus |
 | `-l LANG` | audio language code (default: `en`) |
@@ -75,7 +81,8 @@ and `index.json` with title, accounts, backend, source count, audio paths and UR
 Accounts live in `accounts.toml` (gitignored): copy `accounts.example.toml`. A `[[chrome]]`
 entry names a Chrome profile directory, and every account in its switcher is synced
 (`skip` leaves some out). An `[[enterprise]]` entry is a gcloud account with its project
-number and location. Without the file, `nblm` uses the variables below.
+number and location. `[zotero] group` names the Zotero group library to read from and
+write audio back to. Without the file, `nblm` uses the variables below.
 
 | Variable | Default | Consumed by |
 |---|---|---|
@@ -83,10 +90,12 @@ number and location. Without the file, `nblm` uses the variables below.
 | `NOTEBOOKLM_PROJECT_NUMBER` | — (no enterprise sync) | enterprise fallback |
 | `NOTEBOOKLM_LOCATION` | `global` | enterprise fallback |
 | `NOTEBOOKLM_ENDPOINT_LOCATION` | `NOTEBOOKLM_LOCATION` | enterprise fallback |
+| `ZOTERO_API_KEY` | — | Zotero read and write-back (SECRET) |
+| `ZOTERO_GROUP_ID` | — | Zotero group, without `accounts.toml` |
 | `NBLM_ACCOUNTS` | `./accounts.toml` | account list |
 | `NBLM_OUT` | `./notebooks` | sync output |
 
-See `.env.example` for the reasoning. No variable is a secret: credentials come from
+See `.env.example` for the reasoning. Only `ZOTERO_API_KEY` is a secret: Google credentials come from
 gcloud and the Chrome cookie store, which macOS unlocks through the Keychain prompt for
 "Chrome Safe Storage" on first run.
 

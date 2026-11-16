@@ -22,6 +22,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -336,7 +337,7 @@ def sync_enterprise(a: Enterprise, index: dict) -> None:
 # Sources uploaded from Zotero are named "<item key> · <author year> · <title>.pdf", so a notebook's
 # sources map back to Zotero items on every sync.
 
-ZKEY = re.compile(r"^([A-Z0-9]{8}) · ")
+ZKEY = re.compile(r"^([A-Z0-9]{8})(?: · |  )")  # NotebookLM drops the "·" from upload names
 ZAPI = "https://api.zotero.org"
 
 
@@ -406,6 +407,17 @@ def zotero_pdfs(group: str, kind: str, key: str, into: Path) -> tuple[str, list[
     return name or (items[0]["data"].get("title") if items else key), files
 
 
+def compact(src: Path) -> Path:
+    """Enterprise overviews arrive as ~65 MB WAV; Zotero group storage is a paid quota, so attach a
+    64 kbit/s AAC copy (~11 MB for 23 min) made with macOS's afconvert. Other formats, or no afconvert: as is."""
+    dst = src.with_name(f"zotero-{src.stem}.m4a")
+    if src.suffix != ".wav" or not shutil.which("afconvert"):
+        return src
+    if not dst.exists():
+        subprocess.run(["afconvert", "-f", "m4af", "-d", "aac", "-b", "64000", str(src), str(dst)], check=True)
+    return dst
+
+
 def writeback(group: str, keys: list[str], audio: list[Path], names: dict, d: Path, nb_url: str) -> None:
     """Attach each audio overview to the paper it covers, as a child "Audio" attachment (the team's
     convention, e.g. item 28WYXIS4). Only for single-paper notebooks: an overview of several papers
@@ -421,10 +433,13 @@ def writeback(group: str, keys: list[str], audio: list[Path], names: dict, d: Pa
     kids = [c["data"] for c in zot("GET", f"{g}/items/{key}/children")]
     have = {c.get("filename") for c in kids if c.get("md5")}  # attachments whose file arrived
     orphans = {c.get("filename"): c["key"] for c in kids if c.get("linkMode") == "imported_file" and not c.get("md5")}
-    for a in audio:
-        title = names.get(a.stem) or a.stem
+    for src in audio:
+        if src.name in done:
+            continue
+        title = names.get(src.stem) or src.stem
+        a = compact(src)
         fname = re.sub(r"\W+", "_", title).strip("_")[:100] + a.suffix
-        if a.name in done or fname in have:
+        if fname in have:
             continue
         ctype = {".m4a": "audio/x-m4a", ".wav": "audio/wav", ".mp3": "audio/mpeg"}.get(
             a.suffix, "application/octet-stream"
@@ -471,7 +486,7 @@ def writeback(group: str, keys: list[str], audio: list[Path], names: dict, d: Pa
                 headers={"Content-Type": FORM.split(";")[0], "If-None-Match": "*"},
                 raw=True,
             )
-        done[a.name] = ak
+        done[src.name] = ak
         done_f.write_text(json.dumps(done, indent=1))
         print(f"  zotero: attached {fname} to {key} as {ak}", file=sys.stderr)
 

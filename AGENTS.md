@@ -7,8 +7,11 @@ Working agreement for `nblm`, for humans and agents.
 1. **One file, one command.** `nblm.py` is the whole tool. Bare `nblm` syncs; paths add a
    create after the sync. New behaviour is a flag on that command, not a subcommand,
    until there is a second real verb.
-2. **Sync is read-only remotely.** It may write anything under `$NBLM_OUT`, never delete or
-   modify a remote notebook. Create is the only remote write.
+2. **Sync is read-only on NotebookLM.** It may write anything under `$NBLM_OUT`, never delete
+   or modify a remote notebook; create is the only NotebookLM write. With `[zotero]` set, sync
+   adds one thing to Zotero: an "Audio" child attachment on the paper a single-paper enterprise
+   notebook covers, recorded in `zotero.json` so it is never added twice. It never edits or
+   deletes a Zotero item.
 3. **One failure never stops the others.** An account, notebook or audio fetch that fails
    is reported on stderr and skipped.
 4. **Accounts are data.** Per-user identities live in the gitignored `accounts.toml`;
