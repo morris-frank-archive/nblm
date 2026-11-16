@@ -12,3 +12,10 @@ skip = []                        # emails in the switcher not to sync
 email = "you@example.com"        # gcloud account (gcloud auth list); omit for the active one
 project = "123456789012"         # NotebookLM Enterprise project number
 location = "eu"                  # global | us | eu
+chrome_profile = "Profile 9"     # Chrome profile signed in as `email`, for audio (default: first [[chrome]])
+
+# Team Zotero group (optional; needs ZOTERO_API_KEY with write access). Enables Zotero
+# collection/item links as `nblm` inputs, and attaches enterprise audio overviews back to the
+# paper they cover.
+[zotero]
+group = 6463098

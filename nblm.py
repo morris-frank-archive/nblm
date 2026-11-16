@@ -1,7 +1,8 @@
 """nblm: sync NotebookLM notebooks from every signed-in account into one folder; create one from files.
 
   nblm                        sync every account's notebooks into one combined folder
-  nblm PATH [PATH ...]        sync, then create a notebook from the files (a folder = all its files)
+  nblm PATH [PATH ...]        sync, then create a notebook from the files (a folder = all its files,
+                              a Zotero collection or item link = its PDFs)
        [-t TITLE] [-f EPISODE_FOCUS] [-l LANG] [-a ACCOUNT]
 
 Two kinds of account, both in accounts.toml next to this file (see accounts.example.toml):
@@ -9,17 +10,21 @@ Two kinds of account, both in accounts.toml next to this file (see accounts.exam
                   notebook.google.com (consumer NotebookLM / Gemini Notebook) with its cookies
   [[enterprise]]  a gcloud account + project on the NotebookLM Enterprise API (v1alpha, Pre-GA);
                   new notebooks are created here
+  [zotero]        the team Zotero group: PATH may be a zotero.org / zotero:// collection or item
+                  link, and enterprise audio overviews are attached back to the paper they cover
 Without accounts.toml: Chrome profile $NOTEBOOKLM_CHROME_PROFILE, plus the active gcloud account on
 $NOTEBOOKLM_PROJECT_NUMBER / $NOTEBOOKLM_LOCATION when that is set.
 Output: $NBLM_OUT (default ./notebooks next to this file): <notebook-id>/ + index.json.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import urllib.parse
@@ -67,6 +72,7 @@ class Enterprise:
     location: str = "global"
     email: str | None = None  # None = active gcloud account
     endpoint: str | None = None  # us|eu|global, default: location
+    chrome_profile: str | None = None  # signed in as `email`, for audio; default: the first [[chrome]]
 
     @property
     def label(self):
@@ -83,17 +89,21 @@ class Chrome:
     skip: list[str] = field(default_factory=list)  # emails in the switcher not to sync
 
 
-def load() -> tuple[list[Chrome], list[Enterprise]]:
+@cache
+def load() -> tuple[list[Chrome], list[Enterprise], str | None]:
+    """(chrome profiles, enterprise accounts, Zotero group id or None)."""
     f = Path(os.environ.get("NBLM_ACCOUNTS", HERE / "accounts.toml"))
     if f.exists():
         cfg = tomllib.loads(f.read_text())
-        return [Chrome(**c) for c in cfg.get("chrome", [])], [Enterprise(**e) for e in cfg.get("enterprise", [])]
+        chrome = [Chrome(**c) for c in cfg.get("chrome", [])]
+        ent = [Enterprise(**e) for e in cfg.get("enterprise", [])]
+        return chrome, ent, (str(g) if (g := cfg.get("zotero", {}).get("group")) else None)
     chrome = [Chrome(os.environ.get("NOTEBOOKLM_CHROME_PROFILE", "Default"))]
     ent = []
     if p := os.environ.get("NOTEBOOKLM_PROJECT_NUMBER"):
         loc = os.environ.get("NOTEBOOKLM_LOCATION", "global")
         ent.append(Enterprise(p, loc, endpoint=os.environ.get("NOTEBOOKLM_ENDPOINT_LOCATION")))
-    return chrome, ent
+    return chrome, ent, os.environ.get("ZOTERO_GROUP_ID")
 
 
 # --- web: notebook.google.com through Chrome's cookies -------------------------------------------
@@ -120,9 +130,12 @@ _opener = urllib.request.build_opener(_NoRedirect)
 @dataclass
 class Session:
     profile: str
-    authuser: str  # switcher index; valid for this run (lh3 media hops accept the index, not the email)
+    authuser: str  # switcher index or email (lh3 media hops accept only the index)
     email: str = ""
     tok: dict = field(default_factory=dict)
+    origin: str = WEB  # or the enterprise app, https://notebook.cloud.google.com
+    prefix: str = ""  # enterprise: /go/<location>
+    page: dict = field(default_factory=dict)  # extra page query, e.g. {"project": ...}
 
     def get(self, url: str, data: bytes | None = None, ctype: str | None = None) -> bytes:
         """Follow redirects by hand: audio hops notebook -> lh3.googleusercontent -> lh3.google ->
@@ -130,10 +143,10 @@ class Session:
         for _ in range(8):
             host = urllib.parse.urlsplit(url).hostname or ""
             if host == "accounts.google.com":
-                raise RuntimeError("signed out; open notebook.google.com in Chrome to sign in again")
-            if host.endswith(".google.com") and host != "notebook.google.com" and "authuser=" not in url:
+                raise RuntimeError(f"signed out; open {self.origin} in Chrome to sign in again")
+            if host.endswith(".google.com") and not host.startswith("notebook.") and "authuser=" not in url:
                 url += ("&" if "?" in url else "?") + f"authuser={self.authuser}"
-            h = {"Cookie": cookies(self.profile, host), "User-Agent": UA, "X-Same-Domain": "1", "Origin": WEB}
+            h = {"Cookie": cookies(self.profile, host), "User-Agent": UA, "X-Same-Domain": "1", "Origin": self.origin}
             if ctype:
                 h["Content-Type"] = ctype
             try:
@@ -147,7 +160,8 @@ class Session:
         raise RuntimeError("too many redirects")
 
     def open(self) -> "Session":
-        html = self.get(f"{WEB}/?authuser={urllib.parse.quote(self.authuser)}").decode()
+        q = urllib.parse.urlencode(self.page | {"authuser": self.authuser})
+        html = self.get(f"{self.origin}{self.prefix}/?{q}").decode()
         self.tok = {k: (m.group(1) if (m := re.search(rf'"{k}":"([^"]*)"', html)) else "") for k in TOKENS}
         if not self.tok["SNlM0e"]:
             raise RuntimeError("no session token in page")
@@ -159,10 +173,10 @@ class Session:
             {"f.req": json.dumps([[[rpcid, json.dumps(inner), None, "generic"]]]), "at": self.tok["SNlM0e"]}
         ).encode()
         qs = urllib.parse.urlencode(
-            {"rpcids": rpcid, "source-path": "/", "bl": self.tok["cfb2h"], "f.sid": self.tok["FdrFJe"]}
+            {"rpcids": rpcid, "source-path": f"{self.prefix}/", "bl": self.tok["cfb2h"], "f.sid": self.tok["FdrFJe"]}
             | {"hl": "en", "authuser": self.authuser}
         )
-        raw = self.get(f"{WEB}/_/LabsTailwindUi/data/batchexecute?{qs}", body, FORM).decode()
+        raw = self.get(f"{self.origin}{self.prefix}/_/LabsTailwindUi/data/batchexecute?{qs}", body, FORM).decode()
         for e in json.loads(raw.split("\n", 1)[1]):  # strip the )]}' guard line
             if e[:2] == ["wrb.fr", rpcid]:
                 if e[2] is None:
@@ -194,16 +208,23 @@ def discover(c: Chrome) -> list[Session]:
 
 
 def web_audio(s: Session, art: list, d: Path) -> Path | None:
-    # art: [id, title, type (1 = audio), sources, status (3 = ready), _, [_, opts, url, url, _, [[url, kind, mime]...]]]
+    # art: [id, title, type (1 = audio), sources, status (3 = ready), _, [_, opts, url, url, ...]]
+    # consumer: art[6][5] = [[url, kind, mime], ...]; enterprise: art[6][2] = signed storage.googleapis URL
     if art[2] != 1 or art[4] != 3 or len(art) < 7 or not isinstance(art[6], list):
         return None
+    if done := next(d.glob(f"{art[0]}.*"), None):
+        return done
     media = art[6][5] if len(art[6]) > 5 and isinstance(art[6][5], list) else []
     url = next((m[0] for m in media if len(m) > 2 and m[2] == "audio/mp4"), None)
+    url = url or next((x for x in art[6] if isinstance(x, str) and x.startswith("https://")), None)
     if not url:
         return None
-    dest = d / f"{art[0]}.m4a"
-    if not dest.exists():
-        dest.write_bytes(s.get(url))
+    data = s.get(url)
+    ext = (
+        ".wav" if data[:4] == b"RIFF" else ".mp3" if data[:3] == b"ID3" else ".m4a" if data[4:8] == b"ftyp" else ".bin"
+    )
+    dest = d / f"{art[0]}{ext}"
+    dest.write_bytes(data)
     return dest
 
 
@@ -255,9 +276,21 @@ def ent_url(a: Enterprise, nb: str) -> str:
     return f"https://notebook.cloud.google.com/{a.location}/notebook/{nb}?project={a.project}"
 
 
+def ent_session(a: Enterprise) -> Session:
+    """The enterprise web app, for audio: the API has no audio GET. Its artifact RPC is ca0cne, not
+    the consumer gArtLc (observed 2026-11-16)."""
+    chrome = load()[0]
+    profile = a.chrome_profile or (chrome[0].profile if chrome else "Default")
+    org = "https://notebook.cloud.google.com"
+    return Session(profile, a.email or "0", origin=org, prefix=f"/go/{a.location}", page={"project": a.project}).open()
+
+
 def sync_enterprise(a: Enterprise, index: dict) -> None:
-    # The API has no audio GET, and the enterprise web RPCs refuse cookie auth (status 16, 2026-11-16),
-    # so enterprise sync is metadata only.
+    try:
+        web = ent_session(a)
+    except Exception as e:  # metadata still syncs without the web session
+        print(f"[{a.label}] no audio: {e}", file=sys.stderr)
+        web = None
     nbs, page = [], ""
     while True:
         r = api(a, "GET", f"{a.base}:listRecentlyViewed?pageSize=500" + (f"&pageToken={page}" if page else ""))
@@ -274,11 +307,173 @@ def sync_enterprise(a: Enterprise, index: dict) -> None:
             n = api(a, "GET", f"{a.base}/{nb}")
         except RuntimeError as e:
             print(f"  {nb}: {e}", file=sys.stderr)
-        (OUT / nb).mkdir(exist_ok=True)
-        (OUT / nb / "notebook.json").write_text(json.dumps(n, indent=2, ensure_ascii=False))
+        d = OUT / nb
+        d.mkdir(exist_ok=True)
+        (d / "notebook.json").write_text(json.dumps(n, indent=2, ensure_ascii=False))
         body = n.get("notebook", n)
-        index[nb] = row(nb, body.get("title"), a.label, "enterprise", len(body.get("sources", [])), [], ent_url(a, nb))
-        print(f"  {body.get('title')}", file=sys.stderr)
+        title, audio, arts = body.get("title"), [], []
+        if web:
+            try:
+                ctx = {"70000": f"projects/{a.project}/locations/{a.location}/notebooks/{nb}"}
+                arts = (web.rpc("ca0cne", [[2], nb, ctx]) or [None])[0] or []
+                (d / "artifacts.json").write_text(json.dumps({"raw": arts}, indent=1, ensure_ascii=False))
+                audio = [p for art in arts if (p := web_audio(web, art, d))]
+            except (RuntimeError, OSError) as e:
+                print(f"  {title}: artifacts: {e}", file=sys.stderr)
+        r = index[nb] = row(nb, title, a.label, "enterprise", len(body.get("sources", [])), audio, ent_url(a, nb))
+        print(f"  {title}{f'  [{len(audio)} audio]' if audio else ''}", file=sys.stderr)
+        if group := load()[2]:
+            keys = sorted({m.group(1) for src in body.get("sources", []) if (m := ZKEY.match(src.get("title", "")))})
+            names = {art[0]: art[1] for art in arts}
+            try:
+                r["zotero"] = [{"key": k, "url": zotero_url(group, k)} for k in keys]
+                writeback(group, keys, audio, names, d, r["url"])
+            except (RuntimeError, OSError) as e:
+                print(f"  {title}: zotero: {e}", file=sys.stderr)
+
+
+# --- zotero: the team group library ----------------------------------------------------------------
+# Sources uploaded from Zotero are named "<item key> · <author year> · <title>.pdf", so a notebook's
+# sources map back to Zotero items on every sync.
+
+ZKEY = re.compile(r"^([A-Z0-9]{8}) · ")
+ZAPI = "https://api.zotero.org"
+
+
+def zot(method: str, path: str, body=None, data: bytes | None = None, headers=None, raw=False):
+    if not (key := os.environ.get("ZOTERO_API_KEY")):
+        raise RuntimeError("ZOTERO_API_KEY is not set")
+    h = {"Zotero-API-Key": key, "Zotero-API-Version": "3", **(headers or {})}
+    if body is not None:
+        data, h["Content-Type"] = json.dumps(body).encode(), "application/json"
+    url = path if path.startswith("https://") else f"{ZAPI}{path}"
+    try:
+        with urlopen(Request(url, data=data, method=method, headers=h), timeout=120) as r:
+            out = r.read()
+            return out if raw else json.loads(out or b"null")
+    except HTTPError as e:
+        raise RuntimeError(f"zotero {method} {path}: {e.code} {e.read().decode()[:300]}") from None
+
+
+@cache
+def zotero_slug(group: str) -> str:
+    return re.sub(r"\W+", "_", zot("GET", f"/groups/{group}")["data"]["name"].strip().lower())
+
+
+def zotero_url(group: str, key: str) -> str:
+    return f"https://www.zotero.org/groups/{group}/{zotero_slug(group)}/items/{key}/library"
+
+
+def zotero_ref(arg: str) -> tuple[str, str, str] | None:
+    """(group, 'collections'|'items', key) for a zotero.org or zotero://select link, else None."""
+    m = re.search(r"groups/(\d+)/(?:[^/]+/)?(collections|items)/([A-Z0-9]{8})", arg)
+    return m.groups() if m and ("zotero.org" in arg or arg.startswith("zotero://")) else None
+
+
+def zotero_pdfs(group: str, kind: str, key: str, into: Path) -> tuple[str, list[Path]]:
+    """Download the main PDF of each item behind a collection or item link; returns (name, files)."""
+    g = f"/groups/{group}"
+    if kind == "items":
+        items, name = [zot("GET", f"{g}/items/{key}")], None
+    else:
+        items, start = [], 0
+        while batch := zot("GET", f"{g}/collections/{key}/items/top?limit=100&start={start}"):
+            items, start = items + batch, start + 100
+        name = zot("GET", f"{g}/collections/{key}")["data"]["name"]
+    files = []
+    for it in items:
+        d = it["data"]
+        kids = zot("GET", f"{g}/items/{d['key']}/children") if d["itemType"] != "attachment" else [it]
+        pdf = next(
+            (
+                c
+                for c in kids
+                if c["data"].get("contentType") == "application/pdf"
+                and c["data"].get("linkMode") in ("imported_file", "imported_url")
+            ),
+            None,
+        )
+        if not pdf:
+            print(f"skip (no stored PDF): {d['key']} {d.get('title', '')[:60]}", file=sys.stderr)
+            continue
+        creators = d.get("creators") or [{}]
+        who = creators[0].get("lastName") or creators[0].get("name") or "Anon"
+        year = (re.search(r"\d{4}", d.get("date", "")) or [""])[0]
+        label = re.sub(r'[/\\:*?"<>|]', " ", f"{d['key']} · {who} {year} · {d.get('title', '')}")[:150].strip()
+        f = into / f"{label}.pdf"
+        f.write_bytes(zot("GET", f"{g}/items/{pdf['key']}/file", raw=True))
+        files.append(f)
+    return name or (items[0]["data"].get("title") if items else key), files
+
+
+def writeback(group: str, keys: list[str], audio: list[Path], names: dict, d: Path, nb_url: str) -> None:
+    """Attach each audio overview to the paper it covers, as a child "Audio" attachment (the team's
+    convention, e.g. item 28WYXIS4). Only for single-paper notebooks: an overview of several papers
+    belongs to none of them alone, so it is reported, not filed."""
+    if not keys or not audio:
+        return
+    if len(keys) > 1:
+        print(f"  zotero: {len(audio)} audio over {len(keys)} papers, not attached", file=sys.stderr)
+        return
+    done_f = d / "zotero.json"
+    done = json.loads(done_f.read_text()) if done_f.exists() else {}
+    g, key = f"/groups/{group}", keys[0]
+    kids = [c["data"] for c in zot("GET", f"{g}/items/{key}/children")]
+    have = {c.get("filename") for c in kids if c.get("md5")}  # attachments whose file arrived
+    orphans = {c.get("filename"): c["key"] for c in kids if c.get("linkMode") == "imported_file" and not c.get("md5")}
+    for a in audio:
+        title = names.get(a.stem) or a.stem
+        fname = re.sub(r"\W+", "_", title).strip("_")[:100] + a.suffix
+        if a.name in done or fname in have:
+            continue
+        ctype = {".m4a": "audio/x-m4a", ".wav": "audio/wav", ".mp3": "audio/mpeg"}.get(
+            a.suffix, "application/octet-stream"
+        )
+        note = (
+            f'<p>NotebookLM audio overview “{title}”, generated from this paper in <a href="{nb_url}">{nb_url}</a>.</p>'
+        )
+        att = {
+            "itemType": "attachment",
+            "parentItem": key,
+            "linkMode": "imported_file",
+            "title": "Audio",
+            "contentType": ctype,
+            "filename": fname,
+            "note": note,
+            "tags": [],
+        }
+        if not (ak := orphans.get(fname)):  # retry a previous run's upload that never finished
+            r = zot("POST", f"{g}/items", [att])
+            if not (ak := (r.get("success") or {}).get("0")):
+                raise RuntimeError(f"create attachment: {r.get('failed')}")
+        data = a.read_bytes()
+        auth = zot(
+            "POST",
+            f"{g}/items/{ak}/file",
+            data=urllib.parse.urlencode(
+                {
+                    "md5": hashlib.md5(data, usedforsecurity=False).hexdigest(),  # Zotero asks for md5
+                    "filename": fname,
+                    "filesize": len(data),
+                    "mtime": int(a.stat().st_mtime * 1000),
+                }
+            ).encode(),
+            headers={"Content-Type": FORM.split(";")[0], "If-None-Match": "*"},
+        )
+        if not auth.get("exists"):
+            up = auth["prefix"].encode() + data + auth["suffix"].encode()
+            with urlopen(Request(auth["url"], data=up, headers={"Content-Type": auth["contentType"]}), timeout=600):
+                pass
+            zot(
+                "POST",
+                f"{g}/items/{ak}/file",
+                data=f"upload={auth['uploadKey']}".encode(),
+                headers={"Content-Type": FORM.split(";")[0], "If-None-Match": "*"},
+                raw=True,
+            )
+        done[a.name] = ak
+        done_f.write_text(json.dumps(done, indent=1))
+        print(f"  zotero: attached {fname} to {key} as {ak}", file=sys.stderr)
 
 
 # --- sync ---------------------------------------------------------------------------------------
@@ -299,7 +494,7 @@ def row(nb, title, account, backend, sources, audio, url) -> dict:
 def sync() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     index: dict[str, dict] = {}  # keyed by notebook id: one shared with several accounts appears once
-    chrome, ent = load()
+    chrome, ent, _ = load()
     for c in chrome:
         try:
             sessions = discover(c)
@@ -340,14 +535,29 @@ def collect(paths: list[str]) -> list[Path]:
 
 
 def create(a: Enterprise, paths: list[str], title: str | None, focus: str | None, lang: str) -> None:
-    files = [
-        f for f in collect(paths) if f.suffix[1:].lower() in MIME or print(f"skip (unsupported): {f}", file=sys.stderr)
+    tmp, names, local = Path(tempfile.mkdtemp(prefix="nblm-zotero-")), [], []
+    zfiles = []
+    for p in paths:
+        if ref := zotero_ref(p):
+            name, got = zotero_pdfs(*ref, tmp)
+            names.append(name)
+            zfiles += got
+        else:
+            local.append(p)
+    files = zfiles + [
+        f for f in collect(local) if f.suffix[1:].lower() in MIME or print(f"skip (unsupported): {f}", file=sys.stderr)
     ]
     if not files:
         sys.exit("no supported files")
     if not title:
         p = Path(paths[0]).resolve()
-        title = (p.name if p.is_dir() else p.stem) if len(paths) == 1 else f"nblm {datetime.now():%Y-%m-%d %H:%M}"
+        title = (
+            names[0]
+            if names and len(paths) == 1
+            else (p.name if p.is_dir() else p.stem)
+            if len(paths) == 1
+            else f"nblm {datetime.now():%Y-%m-%d %H:%M}"
+        )
     nb = api(a, "POST", a.base, {"title": title})["notebookId"]
     print(f"[{a.label}] notebook {nb} ({title})", file=sys.stderr)
 
@@ -385,7 +595,7 @@ def create(a: Enterprise, paths: list[str], title: str | None, focus: str | None
 
 def main() -> None:
     ap = argparse.ArgumentParser(prog="nblm", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("paths", nargs="*", help="files or folders for a new notebook (none = sync only)")
+    ap.add_argument("paths", nargs="*", help="files, folders or Zotero links for a new notebook (none = sync only)")
     ap.add_argument("-t", "--title")
     ap.add_argument("-f", "--focus", help="audio overview episode focus")
     ap.add_argument("-l", "--lang", default="en")
