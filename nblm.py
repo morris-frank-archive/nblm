@@ -74,7 +74,7 @@ class Enterprise:
     email: str | None = None  # None = active gcloud account
     endpoint: str | None = None  # us|eu|global, default: location
     chrome_profile: str | None = None  # signed in as `email`, for audio; default: the first [[chrome]]
-    share: list[str] = field(default_factory=list)  # readers of every notebook filed in Zotero
+    share: tuple[str, ...] = ()  # readers of every notebook filed in Zotero (tuple: Enterprise is a cache key)
 
     @property
     def label(self):
@@ -98,7 +98,7 @@ def load() -> tuple[list[Chrome], list[Enterprise], str | None]:
     if f.exists():
         cfg = tomllib.loads(f.read_text())
         chrome = [Chrome(**c) for c in cfg.get("chrome", [])]
-        ent = [Enterprise(**e) for e in cfg.get("enterprise", [])]
+        ent = [Enterprise(**{**e, "share": tuple(e.get("share", ()))}) for e in cfg.get("enterprise", [])]
         return chrome, ent, (str(g) if (g := cfg.get("zotero", {}).get("group")) else None)
     chrome = [Chrome(os.environ.get("NOTEBOOKLM_CHROME_PROFILE", "Default"))]
     ent = []
