@@ -61,7 +61,7 @@ Needs mise and a signed-in `gcloud` (`gcloud auth login` per account). Everythin
 comes from `mise.toml`.
 
 ```sh
-git clone <this repo> && cd notebooklm
+git clone git@github.com:morris-frank/nblm.git && cd nblm
 mise install
 ```
 
