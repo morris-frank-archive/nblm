@@ -1,0 +1,6 @@
+{
+  "name": "nblm",
+  "description": "Turn a topic, URLs, a folder or Zotero links into a NotebookLM Enterprise audio overview, fetched back as a local file.",
+  "version": "0.1.0",
+  "repository": "https://github.com/morris-frank/nblm"
+}

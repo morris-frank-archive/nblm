@@ -4,7 +4,7 @@ Working agreement for `nblm`, for humans and agents.
 
 ## Golden rules
 
-1. **One file, one command.** `nblm.py` is the whole tool. Bare `nblm` syncs; paths add a
+1. **One file, one command.** `nblm.py` is the whole tool (it lives in the skill, see Layout). Bare `nblm` syncs; paths add a
    create after the sync. New behaviour is a flag on that command, not a subcommand,
    until there is a second real verb.
 2. **Sync is read-only on NotebookLM.** It may write anything under `$NBLM_OUT`, never delete
@@ -25,7 +25,10 @@ Working agreement for `nblm`, for humans and agents.
 
 | Path | Holds |
 |---|---|
-| `nblm.py` | the CLI: accounts, web session (Chrome), enterprise API client, sync, create |
+| `skills/nblm/scripts/nblm.py` | the CLI: accounts, web session (Chrome), enterprise API client, sync, create; PEP 723 header so the skill runs it with `uv run --script` |
+| `nblm.py` | symlink to the above, so the package and `./accounts.toml` keep working from the repo root |
+| `skills/nblm/SKILL.md` | the agent skill: input to source folder to notebook to audio (`npx skills add`) |
+| `.claude-plugin/` | Claude Code plugin + marketplace manifests wrapping the skill |
 | `accounts.example.toml` | shape of `accounts.toml` |
 | `.env.example` | every environment variable |
 | `osv-scanner.toml` | the scoped `cryptography` suppression and why |

@@ -65,6 +65,18 @@ git clone git@github.com:morris-frank/nblm.git && cd nblm
 mise install
 ```
 
+**As an agent skill** (no clone, no package): the `nblm` skill bundles the script and runs it with
+`uv run --script`, collecting sources for a topic, URLs or a folder before creating the notebook.
+
+```sh
+npx skills add morris-frank/nblm                       # any skills-aware agent
+claude plugin marketplace add morris-frank/nblm        # Claude Code plugin, for a team or org
+claude plugin install nblm@nblm
+```
+
+The skill reads accounts from `~/.config/nblm/accounts.toml` and writes to `~/.local/share/nblm/`;
+each person still needs their own accounts file and `gcloud auth login`.
+
 ## Usage
 
 | Command | Does |
