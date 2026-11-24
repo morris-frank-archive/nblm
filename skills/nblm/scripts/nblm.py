@@ -673,7 +673,7 @@ def filed(g: str, key: str) -> bool:
     )
 
 
-def queue(group: str, focus: str | None, lang: str) -> None:
+def queue(group: str, account: str | None, focus: str | None, lang: str) -> None:
     """The Zotero tag queue: an item (paper or single attachment) tagged `nblm` gets a notebook and
     becomes `nblm:pending`; once the sync before this has filed its audio, it becomes `nblm:done`.
     queue.json maps item key -> notebook id."""
@@ -687,7 +687,7 @@ def queue(group: str, focus: str | None, lang: str) -> None:
                     retag(g, key, tag, "nblm:done")
                     print(f"queue: {key} {title}: done", file=sys.stderr)
                 elif tag == "nblm":
-                    nb = state.get(key) or create(None, [zotero_url(group, key)], None, focus, lang)[1]
+                    nb = state.get(key) or create(account, [zotero_url(group, key)], None, focus, lang)[1]
                     state[key] = nb
                     state_f.write_text(json.dumps(state, indent=1))
                     retag(g, key, tag, "nblm:pending")
@@ -863,7 +863,7 @@ def main() -> None:
     if args.queue:
         if not (group := load()[2]):
             sys.exit("-q needs [zotero] group")
-        queue(group, args.focus, args.lang)
+        queue(group, args.account, args.focus, args.lang)
     if args.paths:
         try:
             _, _, url = create(args.account, args.paths, args.title, args.focus, args.lang)

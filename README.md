@@ -99,7 +99,7 @@ each person still needs their own accounts file and `gcloud auth login`.
 | `-f FOCUS` | audio overview episode focus |
 | `-l LANG` | audio language code (default: `en`) |
 | `-a EMAIL` | account that creates the notebook: a signed-in Chrome account or an `[[enterprise]]` email (default: the first Chrome account) |
-| `-q` | sync, then work the Zotero tag queue (`nblm` → `nblm:pending` → `nblm:done`) |
+| `-q` | sync, then work the Zotero tag queue (`nblm` → `nblm:pending` → `nblm:done`); `-a` picks the creating account |
 
 Output in `notebooks/`: `<notebook-id>/notebook.json`, `artifacts.json`, `summary.txt` (web), the audio files,
 and `index.json` with title, accounts, backend, source count, audio paths and URL;
