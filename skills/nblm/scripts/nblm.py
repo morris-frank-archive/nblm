@@ -32,6 +32,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -592,6 +593,35 @@ def transcript(a: Path) -> Path:
     return dst
 
 
+TRANSCRIPT_TYP = """#let d = json("t.json")
+#set document(title: d.title)
+#set page(paper: "a4", margin: (x: 2.4cm, y: 2.2cm), numbering: "1", number-align: right)
+#set text(font: ("Inter", "Helvetica"), size: 10pt, fill: rgb("#1f2328"))
+#set par(leading: 0.62em, spacing: 0.9em)
+#text(size: 15pt, weight: "semibold", d.title)
+#v(-0.4em)
+#text(size: 8.5pt, fill: rgb("#6e7781"), d.note)
+#line(length: 100%, stroke: 0.4pt + rgb("#d0d7de"))
+#for (who, said) in d.turns [
+  #grid(columns: (1.4em, 1fr), gutter: 0.6em,
+    text(size: 8.5pt, weight: "semibold", fill: rgb("#6e7781"), who), said)
+]
+"""
+
+
+def transcript_pdf(md: Path, title: str, note: str) -> Path:
+    """The Markdown transcript as a plain A4 PDF (Inter, speaker gutter) that Zotero's reader opens; needs typst."""
+    dst = md.with_suffix(".pdf")
+    if not dst.exists():
+        body = re.sub(r"\A---\n.*?\n---\n|<!--.*?-->", "", md.read_text(), flags=re.S)
+        turns = [list(m.groups()) for m in re.finditer(r"^(\w{1,3}): (.+)$", body, re.M)]
+        with tempfile.TemporaryDirectory() as t:
+            (Path(t) / "t.json").write_text(json.dumps({"title": title, "note": note, "turns": turns}))
+            (Path(t) / "t.typ").write_text(TRANSCRIPT_TYP)
+            subprocess.run(["typst", "compile", "t.typ", str(dst.resolve())], cwd=t, check=True, capture_output=True)
+    return dst
+
+
 def upload(g: str, parent: str, title: str, make, fname: str, ctype: str) -> str:
     """Attach the file `make()` returns under `parent` unless a child with this filename already holds
     a file (then `make` is not called); a child left without one by an interrupted run is reused."""
@@ -675,7 +705,15 @@ def writeback(
         stem = re.sub(r"\W+", "_", title).strip("_")[:100]
         ctype = {".m4a": "audio/x-m4a", ".wav": "audio/wav", ".mp3": "audio/mpeg"}.get(a.suffix, "audio/mpeg")
         upload(g, rk, "Audio", lambda a=a: a, stem + a.suffix, ctype)
-        upload(g, rk, "Transcript", lambda a=a: transcript(a), stem + ".md", "text/markdown")
+        note = f"Transcript of an AI-generated NotebookLM audio overview, not a publication. Sources: {', '.join(keys)}"
+        upload(
+            g,
+            rk,
+            "Transcript",
+            lambda a=a, t=title, n=note: transcript_pdf(transcript(a), t, n),
+            stem + ".pdf",
+            "application/pdf",
+        )
         for k in keys:
             relate(g, rk, k)
             relate(g, k, rk)
@@ -894,27 +932,32 @@ def create(account: str | None, paths: list[str], title: str | None, focus: str 
 
 
 def roster() -> None:
-    """index.json in fzf: enter opens the notebook, ctrl-p plays its first audio, ctrl-z opens its Zotero paper."""
+    """index.json in fzf, one aligned row per notebook with a preview (links + summary). enter opens the
+    notebook, ctrl-p plays its first audio, ctrl-z opens its Zotero paper on zotero.org."""
     rows = []
-    for n in json.loads((OUT / "index.json").read_text())["notebooks"]:
-        filed = (OUT / n["id"] / "zotero.json").exists()
+    for n in sorted(json.loads((OUT / "index.json").read_text())["notebooks"], key=lambda n: n["accounts"][0]):
+        z = n.get("zotero", [])
+        filed = "filed" if (OUT / n["id"] / "zotero.json").exists() else ("paper" if z else "")
         audio = str(OUT / n["audio"][0]) if n["audio"] else ""
-        zurl = n["zotero"][0]["url"] if n.get("zotero") else ""
-        cols = [n["url"], audio, zurl, ",".join(n["accounts"]), n["backend"], f"{len(n['audio'])}♪"]
-        cols += [
-            " ".join(z["key"] for z in n.get("zotero", [])) + (" filed" if filed else ""),
-            n["title"] or "(untitled)",
-        ]
-        rows.append("\t".join(cols))
-    fzf = ["fzf", "-d", "\t", "--with-nth", "4..", "--tiebreak", "index", "--header", "enter open · ^p play · ^z paper"]
+        shown = f"{n['accounts'][0].split('@')[0][:12]:<12} {n['sources']:>3} src {len(n['audio']):>2} ♪  {filed:<5}  "
+        rows.append(
+            "\t".join([n["url"], audio, " ".join(x["url"] for x in z), n["id"], shown + (n["title"] or "(untitled)")])
+        )
+    preview = (
+        f"echo {{1}}; echo {{3}} | tr ' ' '\\n'; echo; "
+        f'fold -s -w "$FZF_PREVIEW_COLUMNS" {shlex.quote(str(OUT))}/{{4}}/summary.txt 2>/dev/null'
+    )
+    fzf = ["fzf", "-d", "\t", "--with-nth", "5", "--tiebreak", "index", "--preview", preview]
     fzf += [
-        "--bind",
-        "enter:execute-silent(open {1})",
-        "--bind",
-        "ctrl-p:execute-silent([ -n {2} ] && afplay {2} >/dev/null 2>&1 &)",
+        "--preview-window",
+        "down,40%,wrap",
+        "--header",
+        "account       sources audio  zotero  title   ·  enter open · ^p play · ^z paper",
     ]
-    fzf += ["--bind", "ctrl-z:execute-silent([ -n {3} ] && open {3})"]
-    subprocess.run(fzf, input="\n".join(sorted(rows, key=lambda r: r.split("\t")[3])), text=True)
+    fzf += ["--bind", "enter:execute-silent(open {1})"]
+    fzf += ["--bind", "ctrl-p:execute-silent([ -n {2} ] && afplay {2} >/dev/null 2>&1 &)"]
+    fzf += ["--bind", "ctrl-z:execute-silent([ -n {3} ] && open $(echo {3} | cut -d' ' -f1))"]
+    subprocess.run(fzf, input="\n".join(rows), text=True)
 
 
 def main() -> None:

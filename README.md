@@ -53,7 +53,7 @@ after the sync.
   "AI-generated NotebookLM audio overview, not a publication." followed by the notebook's own
   summary, its label is "NotebookLM" or "NotebookLM Enterprise", its children are the audio
   (enterprise WAV becomes a 64 kbit/s AAC copy via macOS `afconvert`) and a speaker-labelled
-  transcript from `cappy recording transcribe`, and it is Related both ways to every paper the
+  transcript from `cappy recording transcribe`, as a plain PDF (typst) that Zotero's reader opens, and it is Related both ways to every paper the
   notebook used. `zotero.json` in the notebook folder, and else a Zotero lookup of a recording with
   the same title and notebook URL, keep it from being filed twice. Needs `cappy`; the notebook is
   first shared (web: anyone with the link; enterprise: the `share` list) so the link opens for the
