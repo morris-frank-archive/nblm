@@ -276,7 +276,12 @@ def api(a: Enterprise, method: str, path: str, body=None, data: bytes | None = N
         with urlopen(Request(url, data=data, method=method, headers=h), timeout=120) as r:
             return json.loads(r.read() or b"{}")
     except HTTPError as e:
-        raise RuntimeError(f"{method} {path}: {e.code} {e.read().decode()[:400]}") from None
+        text = e.read().decode()
+        try:  # Google error envelope: show its message, not the raw JSON
+            text = json.loads(text)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            text = text[:400]
+        raise RuntimeError(f"{method} {path}: {e.code} {text}") from None
 
 
 def ent_url(a: Enterprise, nb: str) -> str:
