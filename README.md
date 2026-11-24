@@ -38,11 +38,16 @@ after the sync.
 - **NotebookLM Enterprise.** Notebooks are listed through the official API (`v1alpha`,
   Pre-GA); their audio comes from the enterprise web app with the Chrome profile's cookies,
   since the API has no audio GET. Enterprise audio is WAV, about 65 MB for 20 minutes.
-- **Create from files or Zotero.** Uploads the given files to the first enterprise account
-  (a folder means all its files, recursively, skipping dotfiles), waits for processing,
-  starts an audio overview and opens the notebook. A zotero.org item or collection link
-  (or `zotero://select/...`) stands for its stored PDFs, uploaded as
-  `KEY · Author Year · Title.pdf`.
+- **Create from files or Zotero.** Creates the notebook on consumer NotebookLM
+  (`notebook.google.com`) as the first Chrome account, or as `-a EMAIL` (a signed-in Chrome
+  account, or an `[[enterprise]]` email for the Enterprise API). Uploads the files (a folder
+  means all its files, recursively, skipping dotfiles), waits for processing, starts an audio
+  overview, prints the notebook URL and opens it. A web notebook is then shared as "anyone with
+  the link can view", where the account allows it (Workspace admins can forbid link sharing).
+  A zotero.org item or collection link (or `zotero://select/...`) stands for its stored PDFs,
+  uploaded as `KEY · Author Year · Title.pdf`.
+- **Notebook summary.** Sync stores each web notebook's generated summary (the box at the top of
+  its chat) as `summary.txt`.
 - **Audio back into Zotero.** When `[zotero]` is configured, sync files each enterprise audio
   overview as an Audio Recording item: its URL is the notebook, its children are the audio
   (a 64 kbit/s AAC copy via macOS `afconvert`, about 11 MB instead of 65) and a speaker-labelled
@@ -86,9 +91,9 @@ each person still needs their own accounts file and `gcloud auth login`.
 | `-t TITLE` | notebook title (default: the folder or file name) |
 | `-f FOCUS` | audio overview episode focus |
 | `-l LANG` | audio language code (default: `en`) |
-| `-a EMAIL` | enterprise account that creates the notebook (default: the first) |
+| `-a EMAIL` | account that creates the notebook: a signed-in Chrome account or an `[[enterprise]]` email (default: the first Chrome account) |
 
-Output in `notebooks/`: `<notebook-id>/notebook.json`, `artifacts.json`, the audio files,
+Output in `notebooks/`: `<notebook-id>/notebook.json`, `artifacts.json`, `summary.txt` (web), the audio files,
 and `index.json` with title, accounts, backend, source count, audio paths and URL.
 
 ## Configuration

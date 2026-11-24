@@ -1,6 +1,6 @@
 ---
 name: nblm
-description: Turn whatever the user gives (a topic word, a few URLs, a folder of documents, Zotero links) into a NotebookLM Enterprise notebook and bring its audio overview back as a local file. Collects the sources into one folder first, then runs the bundled nblm script. Use for "make an audio overview / podcast / NotebookLM episode on X", "nblm this", "turn these links into a listen", "audio brief on antimicrobial peptides". Not for reading text aloud (use a TTS tool) or for syncing alone without a new notebook (run the script bare).
+description: Turn whatever the user gives (a topic word, a few URLs, a folder of documents, Zotero links) into a NotebookLM notebook and bring its audio overview back as a local file. Collects the sources into one folder first, then runs the bundled nblm script. Use for "make an audio overview / podcast / NotebookLM episode on X", "nblm this", "turn these links into a listen", "audio brief on antimicrobial peptides". Not for reading text aloud (use a TTS tool) or for syncing alone without a new notebook (run the script bare).
 ---
 
 # nblm: sources in, audio overview out
@@ -14,14 +14,15 @@ NBLM_ACCOUNTS=~/.config/nblm/accounts.toml NBLM_OUT=~/.local/share/nblm/notebook
 ```
 
 Bare, it syncs every account's notebooks and audio into `$NBLM_OUT`. With paths it syncs, then
-uploads the files to a new enterprise notebook, waits for processing, starts the audio overview
-and opens the notebook. It never deletes or edits a remote notebook.
+uploads the files to a new notebook on consumer NotebookLM (the first Chrome account, or `-a EMAIL`;
+an `[[enterprise]]` email uses the Enterprise API), waits for processing, starts the audio overview,
+shares a web notebook as "anyone with the link can view" (where the account allows it) and opens it. It never deletes or edits a remote notebook.
 
 ## 0. Preflight
 
 Stop and tell the user what is missing; do not work around it.
 
-- `uv` on PATH, macOS with Chrome, `gcloud auth login` done for the enterprise account.
+- `uv` on PATH, macOS with Chrome signed in to notebook.google.com; `gcloud auth login` only for an enterprise account.
 - `~/.config/nblm/accounts.toml` exists (or the user's `$NBLM_ACCOUNTS`). Minimal shape:
 
   ```toml
@@ -69,7 +70,7 @@ For a topic or leads, state the sharpened angle in one line before collecting, e
 
 ## 3. Confirm, then create
 
-Creating a notebook is a remote write and, with `share` set, visible to the team. Show the user
+Creating a notebook is a remote write, and a web notebook is shared by link. Show the user
 the title, the episode focus and the source list, and run only after they agree (skip the
 question only if they already said "just do it").
 
@@ -80,7 +81,7 @@ NBLM_ACCOUNTS=~/.config/nblm/accounts.toml NBLM_OUT=~/.local/share/nblm/notebook
 ```
 
 The first run may raise the macOS Keychain prompt for "Chrome Safe Storage"; the user must allow it.
-stderr names the new notebook id; stdout is its JSON.
+stderr names the new notebook id; stdout is its URL.
 
 ## 4. Fetch the audio
 
@@ -92,5 +93,5 @@ NBLM_ACCOUNTS=~/.config/nblm/accounts.toml NBLM_OUT=~/.local/share/nblm/notebook
   uv run --script <skill>/scripts/nblm.py
 ```
 
-The audio lands in `$NBLM_OUT/<notebook-id>/` and is listed in `$NBLM_OUT/index.json`. Hand the
+The audio (and, for web notebooks, `summary.txt`) lands in `$NBLM_OUT/<notebook-id>/` and is listed in `$NBLM_OUT/index.json`. Hand the
 user the absolute path to the audio file, the notebook URL and the manifest path.
