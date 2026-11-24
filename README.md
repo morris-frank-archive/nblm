@@ -54,9 +54,11 @@ after the sync.
   summary, its label is "NotebookLM" or "NotebookLM Enterprise", its children are the audio
   (enterprise WAV becomes a 64 kbit/s AAC copy via macOS `afconvert`) and a speaker-labelled
   transcript from `cappy recording transcribe`, and it is Related both ways to every paper the
-  notebook used. `zotero.json` in the notebook folder keeps it from being filed twice. Needs
-  `cappy`; the notebook is first shared (web: anyone with the link; enterprise: the `share`
-  list) so the link opens for the team. Only sources named with a Zotero key map back.
+  notebook used. `zotero.json` in the notebook folder, and else a Zotero lookup of a recording with
+  the same title and notebook URL, keep it from being filed twice. Needs `cappy`; the notebook is
+  first shared (web: anyone with the link; enterprise: the `share` list) so the link opens for the
+  team. Only sources named with a Zotero key map back, and on the web only notebooks nblm created
+  (listed in `created.json` under `$NBLM_OUT`): hand-made notebooks are never filed or shared.
 - **Zotero tag queue (`-q`).** Tag a paper `nblm` in the group library (or tag one PDF
   attachment to choose it); `nblm -q` creates its notebook and retags it `nblm:pending`, and a
   later `nblm -q`, once the audio is filed, retags it `nblm:done`. Of a paper's PDFs the

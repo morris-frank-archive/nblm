@@ -41,7 +41,7 @@ import urllib.parse
 import urllib.request
 import webbrowser
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from functools import cache
 from pathlib import Path
 from urllib.error import HTTPError
@@ -147,6 +147,7 @@ class Session:
     origin: str = WEB  # or the enterprise app, https://notebook.cloud.google.com
     prefix: str = ""  # enterprise: /go/<location>
     page: dict = field(default_factory=dict)  # extra page query, e.g. {"project": ...}
+    last: str = ""  # id of the last rpc sent
 
     def get(self, url: str, data: bytes | None = None, ctype: str | None = None, headers=None, out=None) -> bytes:
         """Follow redirects by hand: audio hops notebook -> lh3.googleusercontent -> lh3.google ->
@@ -183,6 +184,7 @@ class Session:
         return self
 
     def rpc(self, rpcid: str, inner: list):
+        self.last = rpcid  # create names it when a payload does not parse
         body = urllib.parse.urlencode(
             {"f.req": json.dumps([[[rpcid, json.dumps(inner), None, "generic"]]]), "at": self.tok["SNlM0e"]}
         ).encode()
@@ -246,43 +248,51 @@ def web_audio(s: Session, art: list, d: Path) -> Path | None:
 def sync_web(s: Session, index: dict) -> None:
     nbs = (s.rpc("wXbhsf", [None, 1, None, [2]]) or [None])[0] or []
     print(f"[{s.email}] {len(nbs)} notebooks", file=sys.stderr)
+    mine = set(json.loads(f.read_text())) if (f := OUT / "created.json").exists() else set()
     for n in nbs:
         # n: [title, sources [[[id], name, meta, ...]], id, emoji, _, meta, ...]
-        title, sources, nb = n[0], n[1] or [], n[2]
-        if nb in index:
-            index[nb]["accounts"].append(s.email)
-            continue
-        d = OUT / nb
-        d.mkdir(exist_ok=True)
-        (d / "notebook.json").write_text(json.dumps({"raw": n}, indent=1, ensure_ascii=False))
-        audio, arts = [], []
         try:
-            arts = (s.rpc("gArtLc", [[2], nb, 'NOT artifact.status = "ARTIFACT_STATUS_SUGGESTED"']) or [None])[0] or []
-            (d / "artifacts.json").write_text(json.dumps({"raw": arts}, indent=1, ensure_ascii=False))
-            audio = [p for a in arts if (p := web_audio(s, a, d))]
-        except (RuntimeError, OSError) as e:
-            print(f"  {title}: artifacts: {e}", file=sys.stderr)
+            sync_web_one(s, n, index, mine)
+        except Exception as e:
+            print(f"  {n[0] if n else n}: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+def sync_web_one(s: Session, n: list, index: dict, mine: set) -> None:
+    title, sources, nb = n[0], n[1] or [], n[2]
+    if nb in index:
+        index[nb]["accounts"].append(s.email)
+        return
+    d = OUT / nb
+    d.mkdir(exist_ok=True)
+    (d / "notebook.json").write_text(json.dumps({"raw": n}, indent=1, ensure_ascii=False))
+    audio, arts = [], []
+    try:
+        arts = (s.rpc("gArtLc", [[2], nb, 'NOT artifact.status = "ARTIFACT_STATUS_SUGGESTED"']) or [None])[0] or []
+        (d / "artifacts.json").write_text(json.dumps({"raw": arts}, indent=1, ensure_ascii=False))
+        audio = [p for a in arts if (p := web_audio(s, a, d))]
+    except (RuntimeError, OSError) as e:
+        print(f"  {title}: artifacts: {e}", file=sys.stderr)
+    try:
+        if text := web_summary(s, nb):
+            (d / "summary.txt").write_text(text + "\n")
+    except (RuntimeError, OSError) as e:
+        print(f"  {title}: summary: {e}", file=sys.stderr)
+    r = index[nb] = row(nb, title, s.email, "web", len(sources), audio, f"{WEB}/notebook/{nb}?authuser={s.email}")
+    print(f"  {title}{f'  [{len(audio)} audio]' if audio else ''}", file=sys.stderr)
+    keys = sorted({m.group(1) for src in sources if isinstance(src[1], str) and (m := ZKEY.match(src[1]))})
+    if (group := load()[2]) and keys:
         try:
-            if text := web_summary(s, nb):
-                (d / "summary.txt").write_text(text + "\n")
-        except (RuntimeError, OSError) as e:
-            print(f"  {title}: summary: {e}", file=sys.stderr)
-        r = index[nb] = row(nb, title, s.email, "web", len(sources), audio, f"{WEB}/notebook/{nb}?authuser={s.email}")
-        print(f"  {title}{f'  [{len(audio)} audio]' if audio else ''}", file=sys.stderr)
-        keys = sorted({m.group(1) for src in sources if isinstance(src[1], str) and (m := ZKEY.match(src[1]))})
-        if (group := load()[2]) and keys:
-            try:
-                r["zotero"] = [{"key": k, "url": zotero_url(group, k)} for k in keys]
-                if audio:
-                    try:  # link-public, so the URL filed in Zotero opens for the team
-                        web_share(s, nb)
-                    except RuntimeError as e:  # e.g. a Workspace admin forbids link sharing
-                        print(f"  {title}: not shared: {e}", file=sys.stderr)
-                    summary = f.read_text().strip() if (f := d / "summary.txt").exists() else ""
-                    names = {a[0]: a[1] for a in arts}
-                    writeback(group, keys, audio, names, d, f"{WEB}/notebook/{nb}", "NotebookLM", summary)
-            except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
-                print(f"  {title}: zotero: {e}", file=sys.stderr)
+            r["zotero"] = [{"key": k, "url": zotero_url(group, k)} for k in keys]
+            if audio and nb in mine:  # only notebooks nblm created (created.json); hand-made ones stay untouched
+                try:  # link-public, so the URL filed in Zotero opens for the team
+                    web_share(s, nb)
+                except RuntimeError as e:  # e.g. a Workspace admin forbids link sharing
+                    print(f"  {title}: not shared: {e}", file=sys.stderr)
+                summary = f.read_text().strip() if (f := d / "summary.txt").exists() else ""
+                names = {a[0]: a[1] for a in arts}
+                writeback(group, keys, audio, names, d, f"{WEB}/notebook/{nb}", "NotebookLM", summary)
+        except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
+            print(f"  {title}: zotero: {e}", file=sys.stderr)
 
 
 # Create, share and summary RPCs, observed 2026-11-24. CTX is the client context every one of them
@@ -291,10 +301,17 @@ CTX = [2, None, [1], [1, None, None, None, None, None, None, None, None, None, [
 
 
 def web_summary(s: Session, nb: str) -> str:
-    """The notebook's generated summary (the chat panel's .summary-content box), Markdown bold kept.
+    """The notebook's generated summary (the chat panel's .summary-content box), in Markdown.
     VfAZjd -> [[[summary], [[question, prompt], ...], ...], id]."""
     r = s.rpc("VfAZjd", [nb, CTX])
     return (r and r[0] and r[0][0] and r[0][0][0]) or ""
+
+
+def plain(md: str) -> str:
+    """Markdown headings, **bold**/__bold__ and *em* to plain text (Zotero abstracts are plain)."""
+    s = re.sub(r"^#{1,6}\s+", "", md, flags=re.M)
+    s = re.sub(r"(\*\*|__)(.+?)\1", r"\2", s)
+    return re.sub(r"(?<![*\w])\*(?![\s*])(.+?)(?<![\s*])\*(?![*\w])", r"\1", s)
 
 
 def web_share(s: Session, nb: str) -> None:
@@ -428,39 +445,46 @@ def sync_enterprise(a: Enterprise, index: dict) -> None:
             break
     print(f"[{a.label} · {a.project}] {len(nbs)} enterprise notebooks", file=sys.stderr)
     for n in nbs:
-        nb = n["notebookId"]
-        if nb in index:
-            index[nb]["accounts"].append(a.label)
-            continue
         try:
-            n = api(a, "GET", f"{a.base}/{nb}")
-        except RuntimeError as e:
-            print(f"  {nb}: {e}", file=sys.stderr)
-        d = OUT / nb
-        d.mkdir(exist_ok=True)
-        (d / "notebook.json").write_text(json.dumps(n, indent=2, ensure_ascii=False))
-        body = n.get("notebook", n)
-        title, audio, arts = body.get("title"), [], []
-        if web:
-            try:
-                ctx = {"70000": f"projects/{a.project}/locations/{a.location}/notebooks/{nb}"}
-                arts = (web.rpc("ca0cne", [[2], nb, ctx]) or [None])[0] or []
-                (d / "artifacts.json").write_text(json.dumps({"raw": arts}, indent=1, ensure_ascii=False))
-                audio = [p for art in arts if (p := web_audio(web, art, d))]
-            except (RuntimeError, OSError) as e:
-                print(f"  {title}: artifacts: {e}", file=sys.stderr)
-        r = index[nb] = row(nb, title, a.label, "enterprise", len(body.get("sources", [])), audio, ent_url(a, nb))
-        print(f"  {title}{f'  [{len(audio)} audio]' if audio else ''}", file=sys.stderr)
-        if group := load()[2]:
-            keys = sorted({m.group(1) for src in body.get("sources", []) if (m := ZKEY.match(src.get("title", "")))})
-            names = {art[0]: art[1] for art in arts}
-            try:
-                r["zotero"] = [{"key": k, "url": zotero_url(group, k)} for k in keys]
-                if keys and audio:
-                    share(a, nb)
-                    writeback(group, keys, audio, names, d, r["url"], "NotebookLM Enterprise")
-            except (RuntimeError, OSError) as e:
-                print(f"  {title}: zotero: {e}", file=sys.stderr)
+            sync_enterprise_one(a, web, n, index)
+        except Exception as e:
+            print(f"  {n.get('notebookId')}: {type(e).__name__}: {e}", file=sys.stderr)
+
+
+def sync_enterprise_one(a: Enterprise, web: Session | None, n: dict, index: dict) -> None:
+    nb = n["notebookId"]
+    if nb in index:
+        index[nb]["accounts"].append(a.label)
+        return
+    try:
+        n = api(a, "GET", f"{a.base}/{nb}")
+    except RuntimeError as e:
+        print(f"  {nb}: {e}", file=sys.stderr)
+    d = OUT / nb
+    d.mkdir(exist_ok=True)
+    (d / "notebook.json").write_text(json.dumps(n, indent=2, ensure_ascii=False))
+    body = n.get("notebook", n)
+    title, audio, arts = body.get("title"), [], []
+    if web:
+        try:
+            ctx = {"70000": f"projects/{a.project}/locations/{a.location}/notebooks/{nb}"}
+            arts = (web.rpc("ca0cne", [[2], nb, ctx]) or [None])[0] or []
+            (d / "artifacts.json").write_text(json.dumps({"raw": arts}, indent=1, ensure_ascii=False))
+            audio = [p for art in arts if (p := web_audio(web, art, d))]
+        except (RuntimeError, OSError) as e:
+            print(f"  {title}: artifacts: {e}", file=sys.stderr)
+    r = index[nb] = row(nb, title, a.label, "enterprise", len(body.get("sources", [])), audio, ent_url(a, nb))
+    print(f"  {title}{f'  [{len(audio)} audio]' if audio else ''}", file=sys.stderr)
+    if group := load()[2]:
+        keys = sorted({m.group(1) for src in body.get("sources", []) if (m := ZKEY.match(src.get("title", "")))})
+        names = {art[0]: art[1] for art in arts}
+        try:
+            r["zotero"] = [{"key": k, "url": zotero_url(group, k)} for k in keys]
+            if keys and audio:
+                share(a, nb)
+                writeback(group, keys, audio, names, d, r["url"], "NotebookLM Enterprise")
+        except (RuntimeError, OSError) as e:
+            print(f"  {title}: zotero: {e}", file=sys.stderr)
 
 
 # --- zotero: the team group library ----------------------------------------------------------------
@@ -520,6 +544,7 @@ def zotero_pdfs(group: str, kind: str, key: str, into: Path) -> tuple[str, list[
         else:  # a single attachment: exactly that one, named after its paper
             pdf = pick_pdf([it])
             d = zot("GET", f"{g}/items/{d['parentItem']}")["data"] if d.get("parentItem") else d
+        name = name or d.get("title")  # item link: the paper's title, also for one of its attachments
         if not pdf:
             print(f"skip (no stored PDF): {d['key']} {d.get('title', '')[:60]}", file=sys.stderr)
             continue
@@ -530,7 +555,7 @@ def zotero_pdfs(group: str, kind: str, key: str, into: Path) -> tuple[str, list[
         f = into / f"{label}.pdf"
         f.write_bytes(zot("GET", f"{g}/items/{pdf['key']}/file", raw=True))
         files.append(f)
-    return name or (items[0]["data"].get("title") if items else key), files
+    return name or key, files
 
 
 def pick_pdf(kids: list[dict], cap: int = 50_000_000) -> dict | None:
@@ -566,12 +591,13 @@ def transcript(a: Path) -> Path:
     return dst
 
 
-def upload(g: str, parent: str, title: str, f: Path, fname: str, ctype: str) -> str:
-    """Attach `f` under `parent` unless a child with this filename already holds a file; a child
-    left without one by an interrupted run is reused, not duplicated."""
+def upload(g: str, parent: str, title: str, make, fname: str, ctype: str) -> str:
+    """Attach the file `make()` returns under `parent` unless a child with this filename already holds
+    a file (then `make` is not called); a child left without one by an interrupted run is reused."""
     kids = {c["data"].get("filename"): c["data"] for c in zot("GET", f"{g}/items/{parent}/children")}
     if (k := kids.get(fname)) and k.get("md5"):
         return k["key"]
+    f = make()
     if not (ak := k and k["key"]):
         att = {"itemType": "attachment", "parentItem": parent, "linkMode": "imported_file", "title": title}
         r = zot("POST", f"{g}/items", [{**att, "contentType": ctype, "filename": fname, "tags": []}])
@@ -622,15 +648,18 @@ def writeback(
             continue
         title = names.get(src.stem) or src.stem
         a = compact(src)
-        tx = transcript(a)
-        if not (rk := (rec or {}).get("key")):
+        if not (rk := (rec or {}).get("key")):  # zotero.json may be gone (new $NBLM_OUT): ask Zotero too
+            q = urllib.parse.quote(title)
+            same = zot("GET", f"{g}/items?itemType=audioRecording&qmode=titleCreatorYear&q={q}&limit=100")
+            rk = next((i["key"] for i in same if (i["data"]["url"], i["data"]["title"]) == (nb_url, title)), None)
+        if not rk:
             item = {
                 "itemType": "audioRecording",
                 "title": title,
                 "creators": [
                     {"creatorType": "performer", "name": "NotebookLM"}
                 ],  # performer: audioRecording's primary role
-                "abstractNote": "\n\n".join(filter(None, [DISCLAIMER, summary])),
+                "abstractNote": "\n\n".join(filter(None, [DISCLAIMER, plain(summary)])),
                 "audioRecordingFormat": a.suffix.lstrip("."),
                 "label": label,
                 "date": time.strftime("%Y-%m-%d", time.localtime(src.stat().st_mtime)),
@@ -644,8 +673,8 @@ def writeback(
             done_f.write_text(json.dumps(done, indent=1))
         stem = re.sub(r"\W+", "_", title).strip("_")[:100]
         ctype = {".m4a": "audio/x-m4a", ".wav": "audio/wav", ".mp3": "audio/mpeg"}.get(a.suffix, "audio/mpeg")
-        upload(g, rk, "Audio", a, stem + a.suffix, ctype)
-        upload(g, rk, "Transcript", tx, stem + ".md", "text/markdown")
+        upload(g, rk, "Audio", lambda a=a: a, stem + a.suffix, ctype)
+        upload(g, rk, "Transcript", lambda a=a: transcript(a), stem + ".md", "text/markdown")
         for k in keys:
             relate(g, rk, k)
             relate(g, k, rk)
@@ -679,21 +708,33 @@ def queue(group: str, account: str | None, focus: str | None, lang: str) -> None
     queue.json maps item key -> notebook id."""
     g, state_f = f"/groups/{group}", OUT / "queue.json"
     state = json.loads(state_f.read_text()) if state_f.exists() else {}
+    idx = OUT / "index.json"
+    audio = {r["id"]: r["audio"] for r in json.loads(idx.read_text())["notebooks"]} if idx.exists() else {}
     for tag in ("nblm:pending", "nblm"):
-        for it in zot("GET", f"{g}/items?tag={urllib.parse.quote(tag)}&limit=100"):
+        items, start = [], 0
+        while batch := zot("GET", f"{g}/items?tag={urllib.parse.quote(tag)}&limit=100&start={start}"):
+            items, start = items + batch, start + 100
+        for it in items:
             key, title = it["key"], it["data"].get("title", "")[:60]
             try:
                 if filed(g, key):
                     retag(g, key, tag, "nblm:done")
                     print(f"queue: {key} {title}: done", file=sys.stderr)
+                elif tag == "nblm:pending":  # reported, not retagged: audio can take a while
+                    age = datetime.now(UTC) - datetime.fromisoformat(it["data"]["dateModified"])
+                    if age > timedelta(hours=2) and not audio.get(nb := state.get(key)):
+                        print(
+                            f"queue: {key} {title}: pending {age // timedelta(hours=1)} h, no audio in {nb}",
+                            file=sys.stderr,
+                        )
                 elif tag == "nblm":
                     nb = state.get(key) or create(account, [zotero_url(group, key)], None, focus, lang)[1]
                     state[key] = nb
                     state_f.write_text(json.dumps(state, indent=1))
                     retag(g, key, tag, "nblm:pending")
                     print(f"queue: {key} {title}: notebook {nb}", file=sys.stderr)
-            except (RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as e:
-                print(f"queue: {key} {title}: {e}", file=sys.stderr)
+            except (Exception, SystemExit) as e:  # SystemExit: collect() on a missing path
+                print(f"queue: {key} {title}: {type(e).__name__}: {e}", file=sys.stderr)
 
 
 # --- sync ---------------------------------------------------------------------------------------
@@ -802,7 +843,13 @@ def create(account: str | None, paths: list[str], title: str | None, focus: str 
             else f"nblm {datetime.now():%Y-%m-%d %H:%M}"
         )
     if s:
-        nb = web_create(s, files, title, focus, lang)
+        try:
+            nb = web_create(s, files, title, focus, lang)
+        except (IndexError, TypeError, ValueError) as e:  # an RPC payload changed shape
+            raise RuntimeError(f"{s.last}: unexpected response ({type(e).__name__}: {e})") from None
+        ledger = OUT / "created.json"  # sync files only these in Zotero
+        mine = json.loads(ledger.read_text()) if ledger.exists() else []
+        ledger.write_text(json.dumps(sorted({*mine, nb}), indent=1))
         try:
             web_share(s, nb)
         except RuntimeError as e:  # the notebook stands; only its link stays private
