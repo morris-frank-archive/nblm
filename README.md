@@ -107,25 +107,11 @@ Output in `notebooks/`: `<notebook-id>/notebook.json`, `artifacts.json`, `summar
 and `index.json` with title, accounts, backend, source count, audio paths and URL;
 `queue.json` maps each queued Zotero item to its notebook.
 
-To work the queue every 20 minutes on a Mac, save this as
-`~/Library/LaunchAgents/com.soilytix.nblm.plist` (adjust the repo path), then
-`launchctl load ~/Library/LaunchAgents/com.soilytix.nblm.plist`; `launchctl unload` the same
-path to stop it. Run `nblm -q` once by hand first, so the Keychain prompt for Chrome's cookies
-is answered.
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>com.soilytix.nblm</string>
-  <key>ProgramArguments</key><array>
-    <string>/bin/zsh</string><string>-lc</string>
-    <string>cd ~/code/morris-frank/notebooklm &amp;&amp; mise exec -- ./nblm.py -q</string>
-  </array>
-  <key>StartInterval</key><integer>1200</integer>
-  <key>StandardErrorPath</key><string>/tmp/nblm-queue.log</string>
-</dict></plist>
-```
+To work the queue every 20 minutes on a Mac, run `mise run schedule`: it writes
+`~/Library/LaunchAgents/com.soilytix.nblm.plist` for this checkout, (re)loads it when it differs,
+and prints the job's state; rerun it any time to check or repair the install. Log:
+`/tmp/nblm-queue.log`. Stop with `launchctl bootout gui/$UID/com.soilytix.nblm`. Run `nblm -q`
+once by hand first, so the Keychain prompt for Chrome's cookies is answered.
 
 ## Configuration
 
