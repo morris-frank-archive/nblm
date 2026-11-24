@@ -51,6 +51,7 @@ want=$(cat <<EOF
     <string>$mise_bin</string><string>exec</string><string>-C</string><string>$MISE_PROJECT_ROOT</string>
     <string>--</string><string>$MISE_PROJECT_ROOT/nblm.py</string><string>-q</string>
   </array>
+  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$PATH</string></dict>
   <key>WorkingDirectory</key><string>$MISE_PROJECT_ROOT</string>
   <key>StartInterval</key><integer>1200</integer>
   <key>StandardOutPath</key><string>/tmp/nblm-queue.log</string>
@@ -63,6 +64,7 @@ if [[ "$(cat "$plist" 2>/dev/null)" != "$want" ]]; then
   launchctl bootout "gui/$UID/$label" 2>/dev/null || true
 fi
 plutil -lint "$plist" >/dev/null
+for t in cappy gcloud; do command -v "$t" >/dev/null || echo "warn: $t not on PATH; the job can't use it"; done
 launchctl print "gui/$UID/$label" >/dev/null 2>&1 || launchctl bootstrap "gui/$UID" "$plist"
 launchctl print "gui/$UID/$label" | grep -E "state =|run interval|last exit code" | sed 's/^\s*//'
 echo "ok: $label every 20 min, log /tmp/nblm-queue.log"
