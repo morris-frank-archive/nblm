@@ -48,13 +48,20 @@ after the sync.
   uploaded as `KEY · Author Year · Title.pdf`.
 - **Notebook summary.** Sync stores each web notebook's generated summary (the box at the top of
   its chat) as `summary.txt`.
-- **Audio back into Zotero.** When `[zotero]` is configured, sync files each enterprise audio
-  overview as an Audio Recording item: its URL is the notebook, its children are the audio
-  (a 64 kbit/s AAC copy via macOS `afconvert`, about 11 MB instead of 65) and a speaker-labelled
+- **Audio back into Zotero.** When `[zotero]` is configured, sync files each audio overview
+  (web or enterprise) as an Audio Recording item: its URL is the notebook, its abstract is
+  "AI-generated NotebookLM audio overview, not a publication." followed by the notebook's own
+  summary, its label is "NotebookLM" or "NotebookLM Enterprise", its children are the audio
+  (enterprise WAV becomes a 64 kbit/s AAC copy via macOS `afconvert`) and a speaker-labelled
   transcript from `cappy recording transcribe`, and it is Related both ways to every paper the
-  notebook used. Needs `cappy` and the enterprise `share` list: the notebook is first shared
-  with those readers so the link opens for the team. Only sources named with a Zotero key
-  map back.
+  notebook used. `zotero.json` in the notebook folder keeps it from being filed twice. Needs
+  `cappy`; the notebook is first shared (web: anyone with the link; enterprise: the `share`
+  list) so the link opens for the team. Only sources named with a Zotero key map back.
+- **Zotero tag queue (`-q`).** Tag a paper `nblm` in the group library (or tag one PDF
+  attachment to choose it); `nblm -q` creates its notebook and retags it `nblm:pending`, and a
+  later `nblm -q`, once the audio is filed, retags it `nblm:done`. Of a paper's PDFs the
+  largest is used unless it is over 50 MB and a smaller one exists. Re-tagging a done paper
+  only retags it. Plain `nblm` never creates notebooks.
 
 The consumer side uses the web UI's undocumented `batchexecute` RPCs, so a Google release
 can break it without notice. It never deletes or edits a remote notebook. Both sides list
@@ -92,9 +99,31 @@ each person still needs their own accounts file and `gcloud auth login`.
 | `-f FOCUS` | audio overview episode focus |
 | `-l LANG` | audio language code (default: `en`) |
 | `-a EMAIL` | account that creates the notebook: a signed-in Chrome account or an `[[enterprise]]` email (default: the first Chrome account) |
+| `-q` | sync, then work the Zotero tag queue (`nblm` → `nblm:pending` → `nblm:done`); `-a` picks the creating account |
 
 Output in `notebooks/`: `<notebook-id>/notebook.json`, `artifacts.json`, `summary.txt` (web), the audio files,
-and `index.json` with title, accounts, backend, source count, audio paths and URL.
+and `index.json` with title, accounts, backend, source count, audio paths and URL;
+`queue.json` maps each queued Zotero item to its notebook.
+
+To work the queue every 20 minutes on a Mac, save this as
+`~/Library/LaunchAgents/com.soilytix.nblm.plist` (adjust the repo path), then
+`launchctl load ~/Library/LaunchAgents/com.soilytix.nblm.plist`; `launchctl unload` the same
+path to stop it. Run `nblm -q` once by hand first, so the Keychain prompt for Chrome's cookies
+is answered.
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.soilytix.nblm</string>
+  <key>ProgramArguments</key><array>
+    <string>/bin/zsh</string><string>-lc</string>
+    <string>cd ~/code/morris-frank/notebooklm &amp;&amp; mise exec -- ./nblm.py -q</string>
+  </array>
+  <key>StartInterval</key><integer>1200</integer>
+  <key>StandardErrorPath</key><string>/tmp/nblm-queue.log</string>
+</dict></plist>
+```
 
 ## Configuration
 

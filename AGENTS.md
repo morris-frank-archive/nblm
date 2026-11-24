@@ -43,5 +43,5 @@ Working agreement for `nblm`, for humans and agents.
 ## Definition of done
 
 `mise run check` is green, `nblm` still syncs against a real account, and new remote calls
-are on the `v1alpha` paths documented by Google or reuse the web UI's own RPC ids. There is no test suite yet; add one
-before logic that can be checked without the network grows.
+are on the `v1alpha` paths documented by Google or reuse the web UI's own RPC ids. Logic that can be checked without the network
+gets a stdlib `unittest` in `tests/` (run by `mise run check`).

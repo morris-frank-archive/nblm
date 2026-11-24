@@ -95,3 +95,10 @@ NBLM_ACCOUNTS=~/.config/nblm/accounts.toml NBLM_OUT=~/.local/share/nblm/notebook
 
 The audio (and, for web notebooks, `summary.txt`) lands in `$NBLM_OUT/<notebook-id>/` and is listed in `$NBLM_OUT/index.json`. Hand the
 user the absolute path to the audio file, the notebook URL and the manifest path.
+
+## Zotero queue
+
+With `[zotero]` set, the user can instead tag a paper (or one PDF attachment) `nblm` in the group
+library. `nblm.py -q` syncs, creates a notebook per tagged item and retags it `nblm:pending`; a later
+`-q` run files the audio back as a Related Audio Recording and retags it `nblm:done`. The README has
+a launchd job that runs it every 20 minutes.
