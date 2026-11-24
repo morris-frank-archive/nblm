@@ -9,6 +9,9 @@
   nblm PATH [PATH ...]        sync, then create a notebook from the files (a folder = all its files,
                               a Zotero collection or item link = its PDFs)
        [-t TITLE] [-f EPISODE_FOCUS] [-l LANG] [-a ACCOUNT]
+  nblm -q                     sync, then work the Zotero tag queue: each item (a paper, or one PDF
+                              attachment) tagged `nblm` gets a notebook and becomes `nblm:pending`;
+                              a later run files its audio back and tags it `nblm:done`
 
 Two kinds of account, both in accounts.toml next to this file (see accounts.example.toml):
   [[chrome]]      a Chrome profile; every Google account in its account switcher is synced from
@@ -17,7 +20,7 @@ Two kinds of account, both in accounts.toml next to this file (see accounts.exam
   [[enterprise]]  a gcloud account + project on the NotebookLM Enterprise API (v1alpha, Pre-GA);
                   creates the notebook when -a names its email
   [zotero]        the team Zotero group: PATH may be a zotero.org / zotero:// collection or item
-                  link, and enterprise audio overviews are attached back to the paper they cover
+                  link, and audio overviews are filed back as Audio Recordings Related to their papers
 Without accounts.toml: Chrome profile $NOTEBOOKLM_CHROME_PROFILE, plus the active gcloud account on
 $NOTEBOOKLM_PROJECT_NUMBER / $NOTEBOOKLM_LOCATION when that is set.
 Output: $NBLM_OUT (default ./notebooks next to this file): <notebook-id>/ (+ summary.txt for web) + index.json.
@@ -252,7 +255,7 @@ def sync_web(s: Session, index: dict) -> None:
         d = OUT / nb
         d.mkdir(exist_ok=True)
         (d / "notebook.json").write_text(json.dumps({"raw": n}, indent=1, ensure_ascii=False))
-        audio = []
+        audio, arts = [], []
         try:
             arts = (s.rpc("gArtLc", [[2], nb, 'NOT artifact.status = "ARTIFACT_STATUS_SUGGESTED"']) or [None])[0] or []
             (d / "artifacts.json").write_text(json.dumps({"raw": arts}, indent=1, ensure_ascii=False))
@@ -264,8 +267,19 @@ def sync_web(s: Session, index: dict) -> None:
                 (d / "summary.txt").write_text(text + "\n")
         except (RuntimeError, OSError) as e:
             print(f"  {title}: summary: {e}", file=sys.stderr)
-        index[nb] = row(nb, title, s.email, "web", len(sources), audio, f"{WEB}/notebook/{nb}?authuser={s.email}")
+        r = index[nb] = row(nb, title, s.email, "web", len(sources), audio, f"{WEB}/notebook/{nb}?authuser={s.email}")
         print(f"  {title}{f'  [{len(audio)} audio]' if audio else ''}", file=sys.stderr)
+        keys = sorted({m.group(1) for src in sources if isinstance(src[1], str) and (m := ZKEY.match(src[1]))})
+        if (group := load()[2]) and keys:
+            try:
+                r["zotero"] = [{"key": k, "url": zotero_url(group, k)} for k in keys]
+                if audio:
+                    web_share(s, nb)  # link-public, so the URL filed in Zotero opens for the team
+                    summary = f.read_text().strip() if (f := d / "summary.txt").exists() else ""
+                    names = {a[0]: a[1] for a in arts}
+                    writeback(group, keys, audio, names, d, f"{WEB}/notebook/{nb}", "NotebookLM", summary)
+            except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
+                print(f"  {title}: zotero: {e}", file=sys.stderr)
 
 
 # Create, share and summary RPCs, observed 2026-11-24. CTX is the client context every one of them
@@ -441,7 +455,7 @@ def sync_enterprise(a: Enterprise, index: dict) -> None:
                 r["zotero"] = [{"key": k, "url": zotero_url(group, k)} for k in keys]
                 if keys and audio:
                     share(a, nb)
-                    writeback(group, keys, audio, names, d, r["url"])
+                    writeback(group, keys, audio, names, d, r["url"], "NotebookLM Enterprise")
             except (RuntimeError, OSError) as e:
                 print(f"  {title}: zotero: {e}", file=sys.stderr)
 
@@ -452,6 +466,7 @@ def sync_enterprise(a: Enterprise, index: dict) -> None:
 
 ZKEY = re.compile(r"^([A-Z0-9]{8})(?: · |  )")  # NotebookLM drops the "·" from upload names
 ZAPI = "https://api.zotero.org"
+DISCLAIMER = "AI-generated NotebookLM audio overview, not a publication."
 
 
 def zot(method: str, path: str, body=None, data: bytes | None = None, headers=None, raw=False):
@@ -497,16 +512,11 @@ def zotero_pdfs(group: str, kind: str, key: str, into: Path) -> tuple[str, list[
     files = []
     for it in items:
         d = it["data"]
-        kids = zot("GET", f"{g}/items/{d['key']}/children") if d["itemType"] != "attachment" else [it]
-        pdf = next(
-            (
-                c
-                for c in kids
-                if c["data"].get("contentType") == "application/pdf"
-                and c["data"].get("linkMode") in ("imported_file", "imported_url")
-            ),
-            None,
-        )
+        if d["itemType"] != "attachment":
+            pdf = pick_pdf(zot("GET", f"{g}/items/{d['key']}/children"))
+        else:  # a single attachment: exactly that one, named after its paper
+            pdf = pick_pdf([it])
+            d = zot("GET", f"{g}/items/{d['parentItem']}")["data"] if d.get("parentItem") else d
         if not pdf:
             print(f"skip (no stored PDF): {d['key']} {d.get('title', '')[:60]}", file=sys.stderr)
             continue
@@ -518,6 +528,19 @@ def zotero_pdfs(group: str, kind: str, key: str, into: Path) -> tuple[str, list[
         f.write_bytes(zot("GET", f"{g}/items/{pdf['key']}/file", raw=True))
         files.append(f)
     return name or (items[0]["data"].get("title") if items else key), files
+
+
+def pick_pdf(kids: list[dict], cap: int = 50_000_000) -> dict | None:
+    """The stored PDF to upload: the largest (a full text beats a first-page excerpt) unless it is over
+    `cap` and a smaller one exists (an image-heavy scan of the same paper). Equal or unknown sizes: first."""
+    pdfs = [
+        c
+        for c in kids
+        if c["data"].get("contentType") == "application/pdf"
+        and c["data"].get("linkMode") in ("imported_file", "imported_url")
+    ]
+    size = lambda c: (c.get("links", {}).get("enclosure") or {}).get("length") or 0  # noqa: E731
+    return max([c for c in pdfs if size(c) <= cap] or pdfs, key=size, default=None)
 
 
 def compact(src: Path) -> Path:
@@ -577,7 +600,9 @@ def relate(g: str, key: str, other: str) -> None:
     zot("PATCH", f"{g}/items/{key}", {"relations": rel}, headers=hdr, raw=True)
 
 
-def writeback(group: str, keys: list[str], audio: list[Path], names: dict, d: Path, nb_url: str) -> None:
+def writeback(
+    group: str, keys: list[str], audio: list[Path], names: dict, d: Path, nb_url: str, label: str, summary: str = ""
+) -> None:
     """File each audio overview as its own Zotero item: an "Audio Recording" whose URL is the notebook,
     holding the audio and its transcript, and Related both ways to every paper the notebook used. One
     copy serves any number of papers. zotero.json maps audio file -> recording key, and a recording is
@@ -602,9 +627,9 @@ def writeback(group: str, keys: list[str], audio: list[Path], names: dict, d: Pa
                 "creators": [
                     {"creatorType": "performer", "name": "NotebookLM"}
                 ],  # performer: audioRecording's primary role
-                "abstractNote": "AI-generated NotebookLM audio overview, not a publication. Sources: see Related.",
+                "abstractNote": "\n\n".join(filter(None, [DISCLAIMER, summary])),
                 "audioRecordingFormat": a.suffix.lstrip("."),
-                "label": "NotebookLM Enterprise",
+                "label": label,
                 "date": time.strftime("%Y-%m-%d", time.localtime(src.stat().st_mtime)),
                 "url": nb_url,
                 "tags": [],
@@ -624,6 +649,48 @@ def writeback(group: str, keys: list[str], audio: list[Path], names: dict, d: Pa
         done[src.name] = {"key": rk, "complete": True}
         done_f.write_text(json.dumps(done, indent=1))
         print(f"  zotero: filed “{title}” as {rk}, related to {', '.join(keys)}", file=sys.stderr)
+
+
+def retag(g: str, key: str, old: str, new: str) -> None:
+    item = zot("GET", f"{g}/items/{key}")
+    tags = [t for t in item["data"]["tags"] if t["tag"] != old] + [{"tag": new}]
+    hdr = {"If-Unmodified-Since-Version": str(item["version"])}
+    zot("PATCH", f"{g}/items/{key}", {"tags": tags}, headers=hdr, raw=True)
+
+
+def filed(g: str, key: str) -> bool:
+    """Whether the paper behind `key` (an item or one of its attachments) is Related to an audio recording."""
+    d = zot("GET", f"{g}/items/{key}")["data"]
+    if d.get("parentItem"):
+        d = zot("GET", f"{g}/items/{d['parentItem']}")["data"]
+    rel = (d.get("relations") or {}).get("dc:relation", [])
+    keys = [u.rsplit("/", 1)[1] for u in ([rel] if isinstance(rel, str) else rel) if f"{g}/items/" in u]
+    return bool(keys) and any(
+        i["data"]["itemType"] == "audioRecording" for i in zot("GET", f"{g}/items?itemKey={','.join(keys[:50])}")
+    )
+
+
+def queue(group: str, focus: str | None, lang: str) -> None:
+    """The Zotero tag queue: an item (paper or single attachment) tagged `nblm` gets a notebook and
+    becomes `nblm:pending`; once the sync before this has filed its audio, it becomes `nblm:done`.
+    queue.json maps item key -> notebook id."""
+    g, state_f = f"/groups/{group}", OUT / "queue.json"
+    state = json.loads(state_f.read_text()) if state_f.exists() else {}
+    for tag in ("nblm:pending", "nblm"):
+        for it in zot("GET", f"{g}/items?tag={urllib.parse.quote(tag)}&limit=100"):
+            key, title = it["key"], it["data"].get("title", "")[:60]
+            try:
+                if filed(g, key):
+                    retag(g, key, tag, "nblm:done")
+                    print(f"queue: {key} {title}: done", file=sys.stderr)
+                elif tag == "nblm":
+                    nb = state.get(key) or create(None, [zotero_url(group, key)], None, focus, lang)[1]
+                    state[key] = nb
+                    state_f.write_text(json.dumps(state, indent=1))
+                    retag(g, key, tag, "nblm:pending")
+                    print(f"queue: {key} {title}: notebook {nb}", file=sys.stderr)
+            except (RuntimeError, OSError, subprocess.CalledProcessError, SystemExit) as e:
+                print(f"queue: {key} {title}: {e}", file=sys.stderr)
 
 
 # --- sync ---------------------------------------------------------------------------------------
@@ -787,8 +854,13 @@ def main() -> None:
         help="email that creates it: an [[enterprise]] account or a signed-in Chrome "
         "account (default: the first Chrome account, consumer NotebookLM)",
     )
+    ap.add_argument("-q", "--queue", action="store_true", help="also create notebooks for Zotero items tagged nblm")
     args = ap.parse_args()
     sync()
+    if args.queue:
+        if not (group := load()[2]):
+            sys.exit("-q needs [zotero] group")
+        queue(group, args.focus, args.lang)
     if args.paths:
         try:
             _, _, url = create(args.account, args.paths, args.title, args.focus, args.lang)

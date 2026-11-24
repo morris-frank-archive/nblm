@@ -33,4 +33,5 @@ run = [
   "prek run --all-files",
   "gitleaks dir . --redact --verbose",
   "osv-scanner scan --lockfile uv.lock",
+  "python -m unittest discover -s tests",
 ]
