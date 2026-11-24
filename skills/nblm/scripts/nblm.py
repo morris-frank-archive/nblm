@@ -12,14 +12,15 @@
 
 Two kinds of account, both in accounts.toml next to this file (see accounts.example.toml):
   [[chrome]]      a Chrome profile; every Google account in its account switcher is synced from
-                  notebook.google.com (consumer NotebookLM / Gemini Notebook) with its cookies
+                  notebook.google.com (consumer NotebookLM / Gemini Notebook) with its cookies; new
+                  notebooks are created here (first account, or -a EMAIL) and shared by link
   [[enterprise]]  a gcloud account + project on the NotebookLM Enterprise API (v1alpha, Pre-GA);
-                  new notebooks are created here
+                  creates the notebook when -a names its email
   [zotero]        the team Zotero group: PATH may be a zotero.org / zotero:// collection or item
                   link, and enterprise audio overviews are attached back to the paper they cover
 Without accounts.toml: Chrome profile $NOTEBOOKLM_CHROME_PROFILE, plus the active gcloud account on
 $NOTEBOOKLM_PROJECT_NUMBER / $NOTEBOOKLM_LOCATION when that is set.
-Output: $NBLM_OUT (default ./notebooks next to this file): <notebook-id>/ + index.json.
+Output: $NBLM_OUT (default ./notebooks next to this file): <notebook-id>/ (+ summary.txt for web) + index.json.
 """
 
 import argparse
@@ -144,9 +145,10 @@ class Session:
     prefix: str = ""  # enterprise: /go/<location>
     page: dict = field(default_factory=dict)  # extra page query, e.g. {"project": ...}
 
-    def get(self, url: str, data: bytes | None = None, ctype: str | None = None) -> bytes:
+    def get(self, url: str, data: bytes | None = None, ctype: str | None = None, headers=None, out=None) -> bytes:
         """Follow redirects by hand: audio hops notebook -> lh3.googleusercontent -> lh3.google ->
-        drum.usercontent, and each host needs its own cookies plus the account index."""
+        drum.usercontent, and each host needs its own cookies plus the account index.
+        `out`, a dict, receives the response headers."""
         for _ in range(8):
             host = urllib.parse.urlsplit(url).hostname or ""
             if host == "accounts.google.com":
@@ -157,7 +159,9 @@ class Session:
             if ctype:
                 h["Content-Type"] = ctype
             try:
-                with _opener.open(Request(url, data=data, headers=h), timeout=120) as r:
+                with _opener.open(Request(url, data=data, headers=h | (headers or {})), timeout=300) as r:
+                    if out is not None:
+                        out.update({k.lower(): v for k, v in r.headers.items()})
                     return r.read()
             except HTTPError as e:
                 if e.code not in (301, 302, 303, 307, 308) or not e.headers.get("Location"):
@@ -186,8 +190,9 @@ class Session:
         raw = self.get(f"{self.origin}{self.prefix}/_/LabsTailwindUi/data/batchexecute?{qs}", body, FORM).decode()
         for e in json.loads(raw.split("\n", 1)[1]):  # strip the )]}' guard line
             if e[:2] == ["wrb.fr", rpcid]:
-                if e[2] is None:
-                    raise RuntimeError(f"{rpcid}: status {e[5]}")
+                if e[2] is None:  # e[5]: [code, _, [[ErrorInfo type, [reason]]]]
+                    why = re.findall(r"'([A-Z_]{4,})'", str(e[5])) or [str(e[5])[:200]]
+                    raise RuntimeError(f"{rpcid}: {', '.join(why)}")
                 return json.loads(e[2])
         raise RuntimeError(f"{rpcid}: unexpected response")
 
@@ -254,8 +259,94 @@ def sync_web(s: Session, index: dict) -> None:
             audio = [p for a in arts if (p := web_audio(s, a, d))]
         except (RuntimeError, OSError) as e:
             print(f"  {title}: artifacts: {e}", file=sys.stderr)
+        try:
+            if text := web_summary(s, nb):
+                (d / "summary.txt").write_text(text + "\n")
+        except (RuntimeError, OSError) as e:
+            print(f"  {title}: summary: {e}", file=sys.stderr)
         index[nb] = row(nb, title, s.email, "web", len(sources), audio, f"{WEB}/notebook/{nb}?authuser={s.email}")
         print(f"  {title}{f'  [{len(audio)} audio]' if audio else ''}", file=sys.stderr)
+
+
+# Create, share and summary RPCs, observed 2026-11-24. CTX is the client context every one of them
+# carries as it was sent by the UI.
+CTX = [2, None, [1], [1, None, None, None, None, None, None, None, None, None, [1, 3]]]
+
+
+def web_summary(s: Session, nb: str) -> str:
+    """The notebook's generated summary (the chat panel's .summary-content box), Markdown bold kept.
+    VfAZjd -> [[[summary], [[question, prompt], ...], ...], id]."""
+    r = s.rpc("VfAZjd", [nb, CTX])
+    return (r and r[0] and r[0][0] and r[0][0][0]) or ""
+
+
+def web_share(s: Session, nb: str) -> None:
+    """Anyone with the link can view; idempotent. QDyure [[[nb, None, [1 = anyone with a link, 0]]], 1, None, CTX].
+    A Workspace whose admin forbids link sharing answers BLOCKED_BY_ADMIN_POLICY (soilytix.com does)."""
+    try:
+        s.rpc("QDyure", [[[nb, None, [1, 0]]], 1, None, CTX])
+    except RuntimeError as e:
+        if "BLOCKED_BY_ADMIN_POLICY" in str(e):
+            raise RuntimeError(f"{s.email}'s Workspace admin does not allow sharing notebooks by link") from None
+        raise
+
+
+def web_upload(s: Session, nb: str, f: Path) -> str:
+    """o4cbdc registers the source and returns its id; the bytes then go up as a Google resumable
+    upload to /upload/_/ keyed by notebook, name and source id."""
+    r = s.rpc("o4cbdc", [[[f.name, 3]], nb, CTX])
+    sid = r[0][0][0][0]
+    data, hdr = f.read_bytes(), {}
+    meta = json.dumps({"PROJECT_ID": nb, "SOURCE_NAME": f.name, "SOURCE_ID": sid}).encode()
+    start = {
+        "x-goog-upload-command": "start",
+        "x-goog-upload-protocol": "resumable",
+        "x-goog-upload-header-content-length": str(len(data)),
+    }
+    s.get(f"{WEB}/upload/_/?authuser={s.authuser}", meta, FORM, start, hdr)
+    if not (url := hdr.get("x-goog-upload-url")):
+        raise RuntimeError(f"upload {f.name}: no upload URL")
+    s.get(
+        url,
+        data,
+        "application/octet-stream",
+        {"x-goog-upload-command": "upload, finalize", "x-goog-upload-offset": "0"},
+    )
+    return sid
+
+
+def web_create(s: Session, files: list[Path], title: str, focus: str | None, lang: str) -> str:
+    nb = s.rpc("CCqFvf", ["", None, None, CTX])[2]
+    s.rpc("s0tc2d", [nb, [[None, None, None, [None, title]]], CTX])
+    print(f"[{s.email}] notebook {nb} ({title})", file=sys.stderr)
+    ids = []
+    for f in files:
+        ids.append(web_upload(s, nb, f))
+        print(f"uploaded {f.name}", file=sys.stderr)
+    # rLM1Ne (get notebook): [[title, [[[id], name, meta, [_, status]], ...], ...]]; 2 = ready, 1/5 = processing
+    for _ in range(120):
+        srcs = (s.rpc("rLM1Ne", [nb, None, CTX, None, 1, [[None, None, []]]]) or [[None, []]])[0][1] or []
+        state = {x[0][0]: (x[3] or [None, None])[1] for x in srcs}
+        if all(state.get(i) not in (1, 5, None) for i in ids):
+            break
+        time.sleep(5)
+    if bad := [i for i in ids if state.get(i) != 2]:
+        print(
+            f"sources not ready ({', '.join(f'{i}: {state.get(i)}' for i in bad)}); audio may miss them",
+            file=sys.stderr,
+        )
+    # R7cb6c (create artifact), type 1 = audio; [focus, 2, None, sources, lang, None, 1 = deep dive]
+    ctx = [
+        2,
+        None,
+        None,
+        [1, None, None, None, None, None, None, None, None, None, [1]],
+        [[1, 25, 4, 8, 10, 14, 2, 3, 6]],
+    ]
+    opts = [focus or "", 2, None, [[i] for i in ids], lang, None, 1]
+    art = s.rpc("R7cb6c", [ctx, nb, [None, None, 1, [[[i]] for i in ids], None, None, [None, opts]]])
+    print(f"audio overview: started {art[0][0]}", file=sys.stderr)
+    return nb
 
 
 # --- enterprise: NotebookLM Enterprise API ---------------------------------------------------------
@@ -593,7 +684,30 @@ def collect(paths: list[str]) -> list[Path]:
     return files
 
 
-def create(a: Enterprise, paths: list[str], title: str | None, focus: str | None, lang: str) -> None:
+def web_account(email: str | None) -> Session:
+    """The signed-in Chrome account `email` (any [[chrome]] profile), or the first profile's first account."""
+    chrome = load()[0] or [Chrome()]
+    for c in chrome if email else chrome[:1]:
+        try:  # by switcher index, not email: the upload endpoint ignores an email authuser
+            found = discover(c) if email else [Session(c.profile, "0").open()]
+        except Exception as e:  # e.g. no such profile, Keychain refused
+            print(f"[chrome {c.profile}] {e}", file=sys.stderr)
+            continue
+        if s := next((x for x in found if not email or x.email == email), None):
+            return s
+    raise RuntimeError(f"no Chrome profile is signed in to notebook.google.com{f' as {email}' if email else ''}")
+
+
+def create(account: str | None, paths: list[str], title: str | None, focus: str | None, lang: str):
+    """New notebook from `paths` -> (account label, notebook id, url). `account` is a Chrome account's
+    email (consumer NotebookLM), else an [[enterprise]] email; None = the first Chrome account."""
+    ent = next((x for x in load()[1] if account and x.email == account), None)
+    try:  # an email signed in to Chrome creates on the web even when it is also an [[enterprise]] one
+        s = web_account(account)
+    except RuntimeError:
+        if not ent:
+            raise
+        s = None
     tmp, names, local = Path(tempfile.mkdtemp(prefix="nblm-zotero-")), [], []
     zfiles = []
     for p in paths:
@@ -607,7 +721,7 @@ def create(a: Enterprise, paths: list[str], title: str | None, focus: str | None
         f for f in collect(local) if f.suffix[1:].lower() in MIME or print(f"skip (unsupported): {f}", file=sys.stderr)
     ]
     if not files:
-        sys.exit("no supported files")
+        raise RuntimeError("no supported files")
     if not title:
         p = Path(paths[0]).resolve()
         title = (
@@ -617,6 +731,14 @@ def create(a: Enterprise, paths: list[str], title: str | None, focus: str | None
             if len(paths) == 1
             else f"nblm {datetime.now():%Y-%m-%d %H:%M}"
         )
+    if s:
+        nb = web_create(s, files, title, focus, lang)
+        try:
+            web_share(s, nb)
+        except RuntimeError as e:  # the notebook stands; only its link stays private
+            print(f"not shared: {e}", file=sys.stderr)
+        return s.email, nb, f"{WEB}/notebook/{nb}"
+    a = ent
     nb = api(a, "POST", a.base, {"title": title})["notebookId"]
     print(f"[{a.label}] notebook {nb} ({title})", file=sys.stderr)
     if a.share:
@@ -640,18 +762,17 @@ def create(a: Enterprise, paths: list[str], title: str | None, focus: str | None
 
     for sid in ids:  # sources must finish processing before the audio overview is generated
         for _ in range(60):
-            s = api(a, "GET", f"{a.base}/{nb}/sources/{sid}").get("settings", {}).get("status", "")
-            if s == "SOURCE_STATUS_COMPLETE" or "FAIL" in s:
-                if "FAIL" in s:
-                    print(f"source {sid} failed: {s}", file=sys.stderr)
+            st = api(a, "GET", f"{a.base}/{nb}/sources/{sid}").get("settings", {}).get("status", "")
+            if st == "SOURCE_STATUS_COMPLETE" or "FAIL" in st:
+                if "FAIL" in st:
+                    print(f"source {sid} failed: {st}", file=sys.stderr)
                 break
             time.sleep(5)
 
     opts = {"languageCode": lang, **({"episodeFocus": focus} if focus else {})}
     ao = api(a, "POST", f"{a.base}/{nb}/audioOverviews", {"generationOptions": opts})
     print(f"audio overview: {ao.get('audioOverview', {}).get('status')}", file=sys.stderr)
-    webbrowser.open(ent_url(a, nb))
-    print(json.dumps(api(a, "GET", f"{a.base}/{nb}"), indent=2))
+    return a.label, nb, ent_url(a, nb)
 
 
 def main() -> None:
@@ -660,15 +781,21 @@ def main() -> None:
     ap.add_argument("-t", "--title")
     ap.add_argument("-f", "--focus", help="audio overview episode focus")
     ap.add_argument("-l", "--lang", default="en")
-    ap.add_argument("-a", "--account", help="email of the enterprise account that creates it (default: first)")
+    ap.add_argument(
+        "-a",
+        "--account",
+        help="email that creates it: an [[enterprise]] account or a signed-in Chrome "
+        "account (default: the first Chrome account, consumer NotebookLM)",
+    )
     args = ap.parse_args()
     sync()
     if args.paths:
-        ent = load()[1]
-        a = next((x for x in ent if x.email == args.account), None) if args.account else (ent or [None])[0]
-        if not a:
-            sys.exit(f"no enterprise account{f' {args.account}' if args.account else ''} to create the notebook in")
-        create(a, args.paths, args.title, args.focus, args.lang)
+        try:
+            _, _, url = create(args.account, args.paths, args.title, args.focus, args.lang)
+        except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
+            sys.exit(f"create failed: {e}")
+        print(url)
+        webbrowser.open(url)
 
 
 if __name__ == "__main__":
