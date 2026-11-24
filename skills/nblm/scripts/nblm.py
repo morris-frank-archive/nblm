@@ -274,7 +274,10 @@ def sync_web(s: Session, index: dict) -> None:
             try:
                 r["zotero"] = [{"key": k, "url": zotero_url(group, k)} for k in keys]
                 if audio:
-                    web_share(s, nb)  # link-public, so the URL filed in Zotero opens for the team
+                    try:  # link-public, so the URL filed in Zotero opens for the team
+                        web_share(s, nb)
+                    except RuntimeError as e:  # e.g. a Workspace admin forbids link sharing
+                        print(f"  {title}: not shared: {e}", file=sys.stderr)
                     summary = f.read_text().strip() if (f := d / "summary.txt").exists() else ""
                     names = {a[0]: a[1] for a in arts}
                     writeback(group, keys, audio, names, d, f"{WEB}/notebook/{nb}", "NotebookLM", summary)
