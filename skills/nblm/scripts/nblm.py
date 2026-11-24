@@ -9,6 +9,7 @@
   nblm PATH [PATH ...]        sync, then create a notebook from the files (a folder = all its files,
                               a Zotero collection or item link = its PDFs)
        [-t TITLE] [-f EPISODE_FOCUS] [-l LANG] [-a ACCOUNT]
+  nblm -r                     browse the last sync in fzf: open a notebook, play its audio, open its paper
   nblm -q                     sync, then work the Zotero tag queue: each item (a paper, or one PDF
                               attachment) tagged `nblm` gets a notebook and becomes `nblm:pending`;
                               a later run files its audio back and tags it `nblm:done`
@@ -892,6 +893,30 @@ def create(account: str | None, paths: list[str], title: str | None, focus: str 
     return a.label, nb, ent_url(a, nb)
 
 
+def roster() -> None:
+    """index.json in fzf: enter opens the notebook, ctrl-p plays its first audio, ctrl-z opens its Zotero paper."""
+    rows = []
+    for n in json.loads((OUT / "index.json").read_text())["notebooks"]:
+        filed = (OUT / n["id"] / "zotero.json").exists()
+        audio = str(OUT / n["audio"][0]) if n["audio"] else ""
+        zurl = n["zotero"][0]["url"] if n.get("zotero") else ""
+        cols = [n["url"], audio, zurl, ",".join(n["accounts"]), n["backend"], f"{len(n['audio'])}♪"]
+        cols += [
+            " ".join(z["key"] for z in n.get("zotero", [])) + (" filed" if filed else ""),
+            n["title"] or "(untitled)",
+        ]
+        rows.append("\t".join(cols))
+    fzf = ["fzf", "-d", "\t", "--with-nth", "4..", "--tiebreak", "index", "--header", "enter open · ^p play · ^z paper"]
+    fzf += [
+        "--bind",
+        "enter:execute-silent(open {1})",
+        "--bind",
+        "ctrl-p:execute-silent([ -n {2} ] && afplay {2} >/dev/null 2>&1 &)",
+    ]
+    fzf += ["--bind", "ctrl-z:execute-silent([ -n {3} ] && open {3})"]
+    subprocess.run(fzf, input="\n".join(sorted(rows, key=lambda r: r.split("\t")[3])), text=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="nblm", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("paths", nargs="*", help="files, folders or Zotero links for a new notebook (none = sync only)")
@@ -905,7 +930,10 @@ def main() -> None:
         "account (default: the first Chrome account, consumer NotebookLM)",
     )
     ap.add_argument("-q", "--queue", action="store_true", help="also create notebooks for Zotero items tagged nblm")
+    ap.add_argument("-r", "--roster", action="store_true", help="browse the last sync's notebooks in fzf, no sync")
     args = ap.parse_args()
+    if args.roster:
+        return roster()
     sync()
     if args.queue:
         if not (group := load()[2]):
