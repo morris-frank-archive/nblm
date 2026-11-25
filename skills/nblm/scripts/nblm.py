@@ -9,7 +9,10 @@
   nblm PATH [PATH ...]        sync, then create a notebook from the files (a folder = all its files,
                               a Zotero collection or item link = its PDFs)
        [-t TITLE] [-f EPISODE_FOCUS] [-l LANG] [-a ACCOUNT]
-  nblm -r                     browse the last sync in fzf: open a notebook, play its audio, open its paper
+  nblm -r                     browse the last sync in fzf: open a notebook, play its audio, open its paper,
+                              ctrl-s marks it for publishing (publish.json)
+  nblm -p                     publish the marked notebooks' audio as an unlisted podcast page + RSS feed
+                              ([publish] in accounts.toml: site checkout, bucket mirror, rclone remote, CDN)
   nblm -q                     sync, then work the Zotero tag queue: each item (a paper, or one PDF
                               attachment) tagged `nblm` gets a notebook and becomes `nblm:pending`;
                               a later run files its audio back and tags it `nblm:done`
@@ -29,6 +32,7 @@ Output: $NBLM_OUT (default ./notebooks next to this file): <notebook-id>/ (+ sum
 
 import argparse
 import hashlib
+import html
 import json
 import os
 import re
@@ -44,6 +48,7 @@ import urllib.request
 import webbrowser
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from functools import cache
 from pathlib import Path
 from urllib.error import HTTPError
@@ -609,14 +614,18 @@ TRANSCRIPT_TYP = """#let d = json("t.json")
 """
 
 
+def turns(md: Path) -> list[list[str]]:
+    """[speaker, line] pairs of a cappy transcript, frontmatter and mario comments dropped."""
+    body = re.sub(r"\A---\n.*?\n---\n|<!--.*?-->", "", md.read_text(), flags=re.S)
+    return [list(m.groups()) for m in re.finditer(r"^(\w{1,3}): (.+)$", body, re.M)]
+
+
 def transcript_pdf(md: Path, title: str, note: str) -> Path:
     """The Markdown transcript as a plain A4 PDF (Inter, speaker gutter) that Zotero's reader opens; needs typst."""
     dst = md.with_suffix(".pdf")
     if not dst.exists():
-        body = re.sub(r"\A---\n.*?\n---\n|<!--.*?-->", "", md.read_text(), flags=re.S)
-        turns = [list(m.groups()) for m in re.finditer(r"^(\w{1,3}): (.+)$", body, re.M)]
         with tempfile.TemporaryDirectory() as t:
-            (Path(t) / "t.json").write_text(json.dumps({"title": title, "note": note, "turns": turns}))
+            (Path(t) / "t.json").write_text(json.dumps({"title": title, "note": note, "turns": turns(md)}))
             (Path(t) / "t.typ").write_text(TRANSCRIPT_TYP)
             subprocess.run(["typst", "compile", "t.typ", str(dst.resolve())], cwd=t, check=True, capture_output=True)
     return dst
@@ -931,18 +940,36 @@ def create(account: str | None, paths: list[str], title: str | None, focus: str 
     return a.label, nb, ent_url(a, nb)
 
 
-def roster() -> None:
-    """index.json in fzf, one aligned row per notebook with a preview (links + summary). enter opens the
-    notebook, ctrl-p plays its first audio, ctrl-z opens its Zotero paper on zotero.org."""
+PUBLISH = OUT / "publish.json"  # notebook ids `-p` publishes; nothing else is ever published
+
+
+def published() -> list[str]:
+    return json.loads(PUBLISH.read_text()) if PUBLISH.exists() else []
+
+
+def roster_rows(toggle: str | None = None) -> str:
+    """The roster's fzf rows; `toggle` first flips that notebook in publish.json (ctrl-s)."""
+    pub = published()
+    if toggle:
+        pub = sorted(set(pub) ^ {toggle})
+        PUBLISH.write_text(json.dumps(pub, indent=1) + "\n")
     rows = []
     for n in sorted(json.loads((OUT / "index.json").read_text())["notebooks"], key=lambda n: n["accounts"][0]):
         z = n.get("zotero", [])
         filed = "filed" if (OUT / n["id"] / "zotero.json").exists() else ("paper" if z else "")
         audio = str(OUT / n["audio"][0]) if n["audio"] else ""
         shown = f"{n['accounts'][0].split('@')[0][:12]:<12} {n['sources']:>3} src {len(n['audio']):>2} ♪  {filed:<5}  "
+        shown += "pub  " if n["id"] in pub else "     "
         rows.append(
             "\t".join([n["url"], audio, " ".join(x["url"] for x in z), n["id"], shown + (n["title"] or "(untitled)")])
         )
+    return "\n".join(rows)
+
+
+def roster() -> None:
+    """index.json in fzf, one aligned row per notebook with a preview (links + summary). enter opens the
+    notebook, ctrl-p plays its first audio, ctrl-z opens its Zotero paper on zotero.org, ctrl-s toggles
+    whether `-p` publishes it."""
     preview = (
         f"echo {{1}}; echo {{3}} | tr ' ' '\\n'; echo; "
         f'fold -s -w "$FZF_PREVIEW_COLUMNS" {shlex.quote(str(OUT))}/{{4}}/summary.txt 2>/dev/null'
@@ -952,12 +979,287 @@ def roster() -> None:
         "--preview-window",
         "down,40%,wrap",
         "--header",
-        "account       sources audio  zotero  title   ·  enter open · ^p play · ^z paper",
+        "account       sources audio  zotero  pub  title   ·  enter open · ^p play · ^z paper · ^s publish",
     ]
+    fzf += ["--track", "--id-nth", "4"]  # keep the cursor on the toggled row across the reload
     fzf += ["--bind", "enter:execute-silent(open {1})"]
     fzf += ["--bind", "ctrl-p:execute-silent([ -n {2} ] && afplay {2} >/dev/null 2>&1 &)"]
     fzf += ["--bind", "ctrl-z:execute-silent([ -n {3} ] && open $(echo {3} | cut -d' ' -f1))"]
-    subprocess.run(fzf, input="\n".join(rows), text=True)
+    me = shlex.join([sys.executable, str(Path(__file__).absolute())])
+    fzf += ["--bind", f"ctrl-s:reload({me} --toggle-publish {{4}})"]
+    subprocess.run(fzf, input=roster_rows(), text=True)
+
+
+# --- publish: the notebooks in publish.json as an unlisted podcast ---------------------------------
+# Page + feed go to <site>/podcast/ (a git checkout, pushed); audio and transcript PDFs to the bucket
+# mirror <media>/podcast/<notebook>/, copied up with rclone. Only adds files, never deletes any.
+
+EXT = re.compile(r"\.(pdf|md|epub|txt|docx?)$", re.I)
+CSS = """body { margin: 0; background: var(--bg-app); color: var(--text-primary); font-family: var(--font-sans);
+       font-size: 15px; line-height: 1.6; -webkit-font-smoothing: antialiased; }
+main { max-width: 760px; margin: 0 auto; padding: 40px 16px 80px; }
+a { color: inherit; text-decoration-color: var(--border-medium); text-underline-offset: 2px; }
+a:hover { text-decoration-color: currentColor; }
+.masthead { display: flex; align-items: baseline; flex-wrap: wrap; column-gap: 16px; margin: 0 0 18px; }
+h1 { font-size: 34px; font-weight: 700; line-height: 1.15; letter-spacing: -0.03em; margin: 0; }
+.since { color: var(--text-secondary); font-size: 17px; }
+.masthead .feed { margin-left: auto; font-size: 12.5px; color: var(--text-muted); }
+.rule { height: 1px; background: var(--text-primary); margin: 0 0 18px; }
+.note { color: var(--text-muted); font-size: 12.5px; margin: 0 0 8px; }
+article { padding: 28px 0; border-top: 1px solid var(--border-hairline); }
+.note + article { border-top: 0; }
+.meta { margin: 0; color: var(--text-muted); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase;
+        font-variant-numeric: tabular-nums; }
+h2 { font-size: 21px; font-weight: 600; line-height: 1.3; letter-spacing: -0.01em; margin: 4px 0 2px; }
+.nb { margin: 0; color: var(--text-muted); font-size: 13px; }
+audio { display: block; width: 100%; height: 40px; margin: 14px 0; }
+.summary { margin: 0 0 10px; color: var(--text-secondary); }
+h3 { font-size: 10.5px; font-weight: 500; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-muted);
+     margin: 16px 0 4px; }
+ol { margin: 0; padding-left: 1.4em; font-size: 13px; color: var(--text-secondary); }
+li { margin: 3px 0; overflow-wrap: anywhere; }
+li a { color: var(--text-muted); font-size: 12px; margin-left: 4px; }
+.links { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 12.5px; margin: 14px 0 0; }
+.turn { display: grid; grid-template-columns: 1.4em 1fr; gap: 0 10px; margin: 0 0 12px; }
+.who { font-size: 11.5px; font-weight: 600; color: var(--text-muted); padding-top: 3px; }
+.turn p { margin: 0; }
+"""
+
+
+def norm(s: str) -> str:
+    """Lowercase alphanumerics of a name, without extension or a browser's " (1)" copy suffix."""
+    return re.sub(r"[^a-z0-9]", "", re.sub(r" \(\d+\)$", "", EXT.sub("", s.lower())))
+
+
+def zotero_library(group: str) -> tuple[dict, dict]:
+    """(top item key -> data, normalized title or attachment filename -> top item key), read-only."""
+
+    def every(path: str) -> list[dict]:
+        out: list[dict] = []
+        while page := zot("GET", f"/groups/{group}/{path}&limit=100&start={len(out)}"):
+            out += page
+        return out
+
+    top = {i["key"]: i["data"] for i in every("items/top?")}
+    by = {norm(d.get("title", "")): k for k, d in top.items()}
+    for a in every("items?itemType=attachment"):
+        if (d := a["data"]).get("parentItem") in top and d.get("filename"):
+            by[norm(d["filename"])] = d["parentItem"]
+    by.pop("", None)
+    return top, by
+
+
+def cite(d: dict) -> str:
+    """Authors (Year). Title. Venue."""
+    cs = [c for c in d.get("creators", []) if c.get("creatorType") == "author"] or d.get("creators", [])
+    names = [c.get("lastName") or c.get("name", "") for c in cs]
+    who = f"{names[0]} et al." if len(names) > 2 else " & ".join(names)
+    year = m.group() if (m := re.search(r"\d{4}", d.get("date", ""))) else "n.d."
+    fields = ("publicationTitle", "bookTitle", "proceedingsTitle", "websiteTitle", "publisher", "university")
+    venue = next((d[f] for f in fields if d.get(f)), "")
+    return " ".join(
+        filter(None, [f"{who} ({year}).".strip(), d.get("title", "").rstrip(".") + ".", venue and venue + "."])
+    )
+
+
+def source(name: str, group: str | None, lib: tuple[dict, dict]) -> tuple[str, str]:
+    """(citation, Zotero link) for a source in the group library, else (its cleaned name, its URL or '')."""
+    top, by = lib
+    title = m.group(1) if (m := re.match(r".+? - \d{4} - (.+)", name)) else ""  # Zotero's "Author - Year - Title"
+    k = m.group(1) if (m := ZKEY.match(name)) else by.get(norm(name)) or by.get(norm(title))
+    if group and k in top:
+        return cite(top[k]), zotero_url(group, k)
+    name = name.split(" -- ")[0]  # shadow-library names: "Title -- Authors -- ... -- isbn -- md5 -- archive"
+    clean = EXT.sub("", re.sub(r"^#+\s*|\*", "", ZKEY.sub("", name))).replace("_", " ").strip()
+    return clean, name if name.startswith("https://") else ""
+
+
+def hms(s: int) -> str:
+    return f"{s // 3600}:{s // 60 % 60:02}:{s % 60:02}" if s >= 3600 else f"{s // 60}:{s % 60:02}"
+
+
+def episodes(group: str | None) -> list[dict]:
+    index = {n["id"]: n for n in json.loads((OUT / "index.json").read_text())["notebooks"]}
+    lib = zotero_library(group) if group and os.environ.get("ZOTERO_API_KEY") else ({}, {})
+    eps = []
+    for nb in published():
+        if not (n := index.get(nb)):
+            print(f"publish: {nb} is not in index.json, skipped", file=sys.stderr)
+            continue
+        d = OUT / nb
+        raw = json.loads((d / "notebook.json").read_text())["raw"]
+        arts = json.loads(f.read_text())["raw"] if (f := d / "artifacts.json").exists() else []
+        arts = {a[0]: a for a in arts if isinstance(a, list) and a} if isinstance(arts, list) else {}
+        summary = plain(f.read_text().strip()) if (f := d / "summary.txt").exists() else ""
+        names = [
+            s[1] for s in (raw[1] if isinstance(raw, list) and len(raw) > 1 else None) or [] if isinstance(s[1], str)
+        ]
+        sources = list(dict.fromkeys(source(s, group, lib) for s in names))
+        for rel in n["audio"]:
+            a = OUT / rel
+            art = arts.get(a.stem, [])
+            # web artifact: art[15] = [created s, ns], art[10] = [updated s, ns] (observed 2026-11-25)
+            ts = next((art[i][0] for i in (15, 10) if len(art) > i and isinstance(art[i], list) and art[i]), None)
+            info = subprocess.run(["afinfo", str(a)], capture_output=True, text=True).stdout
+            dur = round(float(m.group(1))) if (m := re.search(r"estimated duration: ([\d.]+)", info)) else 0
+            md = a.with_name(f"{a.stem}.transcript.md")
+            eps.append(
+                {
+                    "nb": nb,
+                    "notebook": n["title"] or "",
+                    "audio": a,
+                    "title": (art[1] if len(art) > 1 and art[1] else None) or n["title"] or a.stem,
+                    "date": datetime.fromtimestamp(ts or a.stat().st_mtime, UTC),
+                    "dur": dur,
+                    "summary": summary,
+                    "sources": sources,
+                    "transcript": md if md.exists() else None,
+                }
+            )
+    return sorted(eps, key=lambda e: e["date"], reverse=True)
+
+
+def page(cfg: dict, title: str, body: str, up: str = "") -> str:
+    """One page of the podcast; `up` is the path back to podcast/ (t/ pages: '../')."""
+    e = html.escape
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
+<title>{e(title)}</title>
+<link rel="icon" href="{up}../favicon.jpg">
+<link rel="stylesheet" href="{up}../tokens.css">
+<link rel="stylesheet" href="{up}podcast.css">
+<link rel="alternate" type="application/rss+xml" title="{e(cfg["title"])}" href="{up}feed.xml">
+{cfg.get("head", "")}
+</head>
+<body>
+<main>
+{body}
+</main>
+</body>
+</html>
+"""
+
+
+def publish() -> None:
+    """Render the notebooks in publish.json into <site>/podcast/ (page, feed, transcript pages), copy their
+    audio and transcript PDFs to the bucket, and commit + push the site when the page changed."""
+    f = Path(os.environ.get("NBLM_ACCOUNTS", HERE / "accounts.toml"))
+    cfg = tomllib.loads(f.read_text()).get("publish") if f.exists() else None
+    if not cfg:
+        sys.exit("-p needs a [publish] table in accounts.toml (see accounts.example.toml)")
+    site, media = Path(cfg["site"]).expanduser() / "podcast", Path(cfg["media"]).expanduser() / "podcast"
+    url, cdn = cfg["url"].rstrip("/") + "/", cfg["cdn"].rstrip("/") + "/podcast/"
+    eps = episodes(load()[2])
+    (site / "t").mkdir(parents=True, exist_ok=True)
+    e = html.escape
+    arts, items = [], []
+    for ep in eps:
+        a, stem = ep["audio"], ep["audio"].stem
+        (media / ep["nb"]).mkdir(parents=True, exist_ok=True)
+        if not (dst := media / ep["nb"] / a.name).exists() or dst.stat().st_size != a.stat().st_size:
+            shutil.copy2(a, dst)
+        audio, size = f"{cdn}{ep['nb']}/{a.name}", a.stat().st_size
+        links = [f'<a href="{audio}" download>Download {a.suffix[1:]} · {size / 1e6:.0f} MB</a>']
+        if md := ep["transcript"]:
+            pdf = transcript_pdf(md, ep["title"], "Transcript of an " + DISCLAIMER[0].lower() + DISCLAIMER[1:])
+            shutil.copy2(pdf, media / ep["nb"] / f"{stem}.transcript.pdf")
+            body = f"""<p class="note"><a href="../#{stem}">← All episodes</a></p>
+<h1>{e(ep["title"])}</h1>
+<div class="rule"></div>
+<p class="note">Transcript of an {e(DISCLAIMER[0].lower() + DISCLAIMER[1:])} Machine transcription, speakers
+labelled A and B. <a href="{cdn}{ep["nb"]}/{stem}.transcript.pdf">PDF</a></p>
+<audio controls preload="none" src="{audio}"></audio>
+""" + "\n".join(f'<div class="turn"><span class="who">{e(w)}</span><p>{e(t)}</p></div>' for w, t in turns(md))
+            (site / "t" / f"{stem}.html").write_text(page(cfg, f"{ep['title']} · transcript", body, "../"))
+            links += [
+                f'<a href="t/{stem}.html">Transcript</a>',
+                f'<a href="{cdn}{ep["nb"]}/{stem}.transcript.pdf">PDF</a>',
+            ]
+        srcs = "\n".join(
+            f"<li>{e(c)}"
+            + (f' <a href="{e(u)}">{"Zotero" if "zotero.org" in u else "link"}</a>' if u else "")
+            + "</li>"
+            for c, u in ep["sources"]
+        )
+        summary = "".join(f'<p class="summary">{e(p)}</p>' for p in ep["summary"].split("\n\n") if p.strip())
+        n = len(ep["sources"])
+        when = f'<time datetime="{ep["date"]:%Y-%m-%d}">{ep["date"]:%-d %b %Y}</time>'
+        meta = f"{when} · {hms(ep['dur'])} · {n} source{'s' * (n != 1)}"
+        nbline = f'<p class="nb">Notebook: {e(ep["notebook"])}</p>' if ep["notebook"] != ep["title"] else ""
+        arts.append(
+            f"""<article id="{stem}">
+<p class="meta">{meta}</p>
+<h2>{e(ep["title"])}</h2>
+{nbline}
+<audio controls preload="none" src="{audio}"></audio>
+{summary}
+<h3>Sources</h3>
+<ol>
+{srcs}
+</ol>
+<p class="links">{" ".join(links)}</p>
+</article>"""
+        )
+        ctype = "audio/x-m4a" if a.suffix == ".m4a" else MIME.get(a.suffix[1:], "audio/mpeg")
+        desc = summary + f"<p>Sources:</p><ol>{srcs}</ol><p>{e(DISCLAIMER)}</p>"
+        items.append(
+            f"""<item>
+<title>{e(ep["title"])}</title>
+<guid isPermaLink="false">{stem}</guid>
+<link>{url}#{stem}</link>
+<pubDate>{format_datetime(ep["date"])}</pubDate>
+<enclosure url="{audio}" length="{size}" type="{ctype}"/>
+<itunes:duration>{ep["dur"]}</itunes:duration>
+<description>{e(desc)}</description>
+</item>"""
+        )
+    t = sum(ep["dur"] for ep in eps)
+    total = f"{t // 3600} h {t // 60 % 60} min"
+    body = f"""<header class="masthead"><h1>{e(cfg["title"])}</h1>
+<span class="since">{len(eps)} episodes · {total}</span><a class="feed" href="feed.xml">RSS feed</a></header>
+<div class="rule"></div>
+<p class="note">{e(DISCLAIMER)} Each episode is a NotebookLM conversation about the sources listed under it, with
+NotebookLM's own summary; transcripts are machine transcriptions.</p>
+""" + "\n".join(arts)
+    (site / "podcast.css").write_text(CSS)
+    (site / "index.html").write_text(page(cfg, cfg["title"], body))
+    icon = urllib.parse.urljoin(url, "../favicon.jpg")
+    built = format_datetime(eps[0]["date"]) if eps else ""
+    (site / "feed.xml").write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:atom="http://www.w3.org/2005/Atom">
+<channel>
+<title>{e(cfg["title"])}</title>
+<link>{url}</link>
+<atom:link href="{url}feed.xml" rel="self" type="application/rss+xml"/>
+<description>{e(DISCLAIMER)}</description>
+<language>en</language>
+<lastBuildDate>{built}</lastBuildDate>
+<image><url>{icon}</url><title>{e(cfg["title"])}</title><link>{url}</link></image>
+<itunes:image href="{icon}"/>
+<itunes:author>{e(cfg.get("author", ""))}</itunes:author>
+<itunes:explicit>false</itunes:explicit>
+<itunes:category text="Science"/>
+<itunes:block>Yes</itunes:block>
+{chr(10).join(items)}
+</channel>
+</rss>
+""")
+    subprocess.run(["rclone", "copy", str(media), cfg["remote"].rstrip("/") + "/podcast"], check=True)
+    git = ["git", "-C", str(site.parent)]
+    if subprocess.run([*git, "status", "--porcelain", "--", "podcast"], capture_output=True, text=True).stdout:
+        subprocess.run([*git, "add", "--", "podcast"], check=True)
+        subprocess.run(
+            [*git, "commit", "-qm", f"chore(podcast): refresh {datetime.now():%Y-%m-%d}", "--", "podcast"], check=True
+        )
+        subprocess.run([*git, "push", "-q"], check=True)
+        print(f"published {len(eps)} episodes: {url}", file=sys.stderr)
+    else:
+        print(f"unchanged ({len(eps)} episodes): {url}", file=sys.stderr)
 
 
 def main() -> None:
@@ -974,9 +1276,20 @@ def main() -> None:
     )
     ap.add_argument("-q", "--queue", action="store_true", help="also create notebooks for Zotero items tagged nblm")
     ap.add_argument("-r", "--roster", action="store_true", help="browse the last sync's notebooks in fzf, no sync")
+    ap.add_argument(
+        "-p",
+        "--publish",
+        action="store_true",
+        help="publish the notebooks in publish.json as an unlisted podcast, no sync",
+    )
+    ap.add_argument("--toggle-publish", metavar="ID", help=argparse.SUPPRESS)  # the roster's ctrl-s
     args = ap.parse_args()
+    if args.toggle_publish:
+        return print(roster_rows(args.toggle_publish))
     if args.roster:
         return roster()
+    if args.publish:
+        return publish()
     sync()
     if args.queue:
         if not (group := load()[2]):

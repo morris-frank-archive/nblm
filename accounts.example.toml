@@ -20,3 +20,15 @@ share = ["team@example.com"]    # readers of every notebook filed in Zotero, so 
 # paper they cover.
 [zotero]
 group = 6463098
+
+# `nblm -p` (optional): publish the notebooks listed in $NBLM_OUT/publish.json (toggle with ctrl-s in
+# `nblm -r`) as an unlisted podcast page + RSS feed. Only adds files; never deletes.
+[publish]
+site = "~/code/example.com"                  # git checkout of a static site; only podcast/ is written, committed, pushed
+url = "https://example.com/podcast/"         # where that podcast/ is served
+media = "~/b2/media"                         # local mirror of the media bucket; files land in podcast/<notebook-id>/
+remote = "B2:media"                          # rclone remote of the bucket (rclone copy, never sync)
+cdn = "https://cdn.example.com/media"        # public URL of the bucket
+title = "Audio overviews"
+author = "Your Name"
+head = ""                                    # extra <head> HTML, e.g. an analytics script

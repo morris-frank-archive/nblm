@@ -102,7 +102,8 @@ each person still needs their own accounts file and `gcloud auth login`.
 | `-l LANG` | audio language code (default: `en`) |
 | `-a EMAIL` | account that creates the notebook: a signed-in Chrome account or an `[[enterprise]]` email (default: the first Chrome account) |
 | `-q` | sync, then work the Zotero tag queue (`nblm` → `nblm:pending` → `nblm:done`); `-a` picks the creating account |
-| `-r` | browse the last sync's roster in fzf (no sync): enter opens the notebook, ctrl-p plays its audio, ctrl-z opens its Zotero paper |
+| `-r` | browse the last sync's roster in fzf (no sync): enter opens the notebook, ctrl-p plays its audio, ctrl-z opens its Zotero paper, ctrl-s marks it for publishing (`publish.json`) |
+| `-p` | publish the marked notebooks (no sync) as an unlisted podcast: page, transcript pages and RSS feed into `[publish] site`/podcast/ (committed and pushed only when changed), audio and transcript PDFs copied to the bucket with `rclone copy`; never deletes |
 
 Output in `notebooks/`: `<notebook-id>/notebook.json`, `artifacts.json`, `summary.txt` (web), the audio files,
 and `index.json` with title, accounts, backend, source count, audio paths and URL;
