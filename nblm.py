@@ -1170,7 +1170,7 @@ def tui() -> None:
 
 # --- publish: the notebooks in publish.json as an unlisted podcast ---------------------------------
 # Everything goes to the bucket mirror <media>/podcast/ and is copied up with rclone (adds and updates,
-# never deletes): episodes.json + feed.xml at the top, audio, transcript JSON and PDF in <notebook>/.
+# never deletes): episodes.json + feed.xml at the top, audio, transcript JSON, PDF and Markdown in <notebook>/.
 # The site's podcast/ page renders episodes.json; its /podcast/feed.xml redirects to the bucket's.
 
 EXT = re.compile(r"\.(pdf|md|epub|txt|docx?)$", re.I)
@@ -1297,9 +1297,10 @@ def publish() -> None:
         if md := ep["transcript"]:
             pdf = transcript_pdf(md, ep["title"], "Transcript of an " + DISCLAIMER[0].lower() + DISCLAIMER[1:])
             shutil.copy2(pdf, media / nb / f"{stem}.transcript.pdf")
+            shutil.copy2(md, media / nb / md.name)
             ts = [{"speaker": w, "text": t} for w, t in turns(md)]
             (media / nb / f"{stem}.transcript.json").write_text(json.dumps({"id": stem, "turns": ts}, indent=1))
-            tr = {"json": f"{cdn}{nb}/{stem}.transcript.json", "pdf": f"{cdn}{nb}/{stem}.transcript.pdf"}
+            tr = {k: f"{cdn}{nb}/{stem}.transcript.{k}" for k in ("json", "pdf", "md")}
         summary = [p.strip() for p in ep["summary"].split("\n\n") if p.strip()]
         sources = [{"citation": c, "url": u or None} for c, u in ep["sources"]]
         out.append(
