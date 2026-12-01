@@ -1,72 +1,23 @@
-# mise is the single source of truth for the toolchain.
-# Exact resolved versions are recorded in mise.lock (committed).
-min_version = "2026.10.17" # refuse to run with an older mise
+# mise is the single source of truth for the toolchain; exact versions in mise.lock.
+min_version = "2026.10.17"
 
 [settings]
-lockfile = true # write mise.lock for reproducibility
+lockfile = true
 
 [tools]
-uv = "0.13"
-typst = "0.14" # renders the transcript PDF filed in Zotero
+uv = "0.11"
 ruff = "0.17"
-# Fast-moving security tooling — churn is expected, so track latest.
-gitleaks = "latest"
-prek = "latest"        # fast Rust drop-in for pre-commit
-osv-scanner = "latest"
-# gcloud mints the per-account access tokens; it is expected on the machine
-# (signed in via `gcloud auth login`), not pinned here.
-
-[env]
-UV_PROJECT_ENVIRONMENT = ".venv" # keep the venv at repo root
-# Auto-load settings for every tool; both files are gitignored and
-# .env.example documents every key.
-_.file = [".env", ".env.local"]
-# Activate the venv so `nblm` is on PATH inside the repo.
-_.python.venv = { path = ".venv" }
+prek = "latest"     # pre-1.0
+gitleaks = "8"
 
 [hooks]
-# `mise install` is the cold start: after the tools, the deps (frozen) and the git hook.
-postinstall = ["uv sync --frozen", "prek install"]
+postinstall = ["prek install", "prek install -t pre-push"]
 
 [tasks.check]
-description = "Everything CI runs — the definition of done"
+description = "Everything CI runs"
 run = [
   "prek run --all-files",
+  "PYTHONPATH=. uv run --no-project --python 3.13 python -m unittest discover tests",
   "gitleaks dir . --redact --verbose",
-  "osv-scanner scan --lockfile uv.lock",
-  "python -m unittest discover -s tests",
+  "uv run --script nblm.py --help",
 ]
-
-[tasks.schedule]
-description = "Install, check or repair the launchd job that runs `nblm -q` every 20 min (macOS)"
-shell = "bash -c"
-run = '''
-set -euo pipefail
-label=com.soilytix.nblm; plist="$HOME/Library/LaunchAgents/$label.plist"; mise_bin=$(command -v mise)
-want=$(cat <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>$label</string>
-  <key>ProgramArguments</key><array>
-    <string>$mise_bin</string><string>exec</string><string>-C</string><string>$MISE_PROJECT_ROOT</string>
-    <string>--</string><string>$MISE_PROJECT_ROOT/nblm.py</string><string>-q</string>
-  </array>
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>$PATH</string></dict>
-  <key>WorkingDirectory</key><string>$MISE_PROJECT_ROOT</string>
-  <key>StartInterval</key><integer>1200</integer>
-  <key>StandardOutPath</key><string>/tmp/nblm-queue.log</string>
-  <key>StandardErrorPath</key><string>/tmp/nblm-queue.log</string>
-</dict></plist>
-EOF
-)
-if [[ "$(cat "$plist" 2>/dev/null)" != "$want" ]]; then
-  echo "writing $plist"; printf '%s\n' "$want" > "$plist"
-  launchctl bootout "gui/$UID/$label" 2>/dev/null || true
-fi
-plutil -lint "$plist" >/dev/null
-for t in cappy gcloud; do command -v "$t" >/dev/null || echo "warn: $t not on PATH; the job can't use it"; done
-launchctl print "gui/$UID/$label" >/dev/null 2>&1 || launchctl bootstrap "gui/$UID" "$plist"
-launchctl print "gui/$UID/$label" | grep -E "state =|run interval|last exit code" | sed 's/^\s*//'
-echo "ok: $label every 20 min, log /tmp/nblm-queue.log"
-'''

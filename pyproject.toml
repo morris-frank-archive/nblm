@@ -1,36 +1,10 @@
-[project]
-name = "nblm"
-version = "0.1.0"
-description = "Sync NotebookLM Enterprise notebooks across accounts; create one from files"
-requires-python = ">=3.13"
-dependencies = ["pycookiecheat"]
-
-[project.scripts]
-nblm = "nblm:main"
-
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
-
-[tool.hatch.build.targets.wheel]
-only-include = ["nblm.py"]
-
-[tool.uv]
-required-version = ">=0.13,<0.14"   # enforce the uv minor that made the lock
-# Dependency cooldown: never resolve a release younger than this. Supply-chain
-# safety margin (malicious releases usually get yanked within days). Sliding
-# window — reproducibility still comes from uv.lock + `uv sync --frozen`.
-exclude-newer = "2 weeks ago"
-
+# Only tool config: nblm is one PEP 723 script (deps in its header, run by `uv run --script`),
+# so there is no package, no lock and nothing to build.
 [tool.ruff]
 line-length = 120
 target-version = "py313"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "S"]  # S = bandit rules, so no separate SAST tool
-ignore = [
-  "E401",  # one-line stdlib import list is deliberate in a single-file CLI
-  "S310",  # urlopen only ever gets https URLs built in-code or returned by Google
-  "S603",  # subprocess runs gcloud with a fixed argv, no shell
-  "S607",  # gcloud is resolved from PATH on purpose (user's install)
-]
+select = ["E", "F", "W", "I", "UP", "B", "S"]
+# It is a CLI that shells out (gcloud, fzf, rclone) and calls URLs it builds itself.
+ignore = ["S603", "S607", "S310"]

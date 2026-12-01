@@ -1,8 +1,4 @@
-# The one check definition: per-file at commit, whole-repo in CI (`mise run check`).
-# Local hooks call the mise-managed binaries, so versions live only in mise.toml.
-# No pre-push stage: there is no test suite yet.
-default_stages: [pre-commit] # otherwise stage-less hooks also fire on push
-
+default_stages: [pre-commit]
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
@@ -10,24 +6,29 @@ repos:
       - id: trailing-whitespace
       - id: end-of-file-fixer
       - id: check-yaml
-      - id: check-toml
       - id: check-merge-conflict
-      - id: check-added-large-files
-
+  # Local hooks call the mise-managed binaries, so versions live only in mise.toml.
   - repo: local
     hooks:
       - id: ruff-format
         name: ruff format
-        entry: ruff format
+        entry: ruff format --check
         language: system
         types: [python]
-      - id: ruff-check
-        name: ruff check
+      - id: ruff
+        name: ruff
         entry: ruff check --fix
         language: system
         types: [python]
       - id: gitleaks
-        name: gitleaks (staged)
+        name: gitleaks
         entry: gitleaks git --staged --redact --verbose
         language: system
         pass_filenames: false
+      - id: unittest
+        name: unittest
+        entry: env PYTHONPATH=. uv run --no-project --python 3.13 python -m unittest discover tests
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push]

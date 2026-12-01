@@ -1,6 +1,3 @@
-# Normalize to LF regardless of OS — keeps scripts runnable, kills diff noise.
+# LF everywhere keeps the script runnable.
 * text=auto eol=lf
-*.sh text eol=lf
-# Lockfiles are generated; treat as such (cleaner diffs/reviews).
-uv.lock linguist-generated=true
 mise.lock linguist-generated=true
