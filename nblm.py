@@ -322,7 +322,7 @@ def web_audio(s: Session, art: list, d: Path) -> Path | None:
     # consumer: art[6][5] = [[url, kind, mime], ...]; enterprise: art[6][2] = signed storage.googleapis URL
     if art[2] != 1 or art[4] != 3 or len(art) < 7 or not isinstance(art[6], list):
         return None
-    if done := next(d.glob(f"{art[0]}.*"), None):
+    if done := next((p for p in d.glob(f"{art[0]}.*") if ".transcript." not in p.name), None):  # not its transcript
         return done
     media = art[6][5] if len(art[6]) > 5 and isinstance(art[6][5], list) else []
     url = next((m[0] for m in media if len(m) > 2 and m[2] == "audio/mp4"), None)
