@@ -9,3 +9,11 @@
 
 Done means `mise run check` is green (ruff, the `tests/` unittests, gitleaks, `--help` runs) and new pure logic has a test. Commit straight to `main`
 with Conventional Commits.
+
+## Shipping
+
+A change is done when it is installed, not when the files are edited. Unless the user says
+otherwise, carry every change through without asking again: `mise run check`, commit to
+`main`, push (the formula is HEAD-only, so the push is the release), then update the local
+install with `brew upgrade --fetch-HEAD nblm`. Force-pushes and history rewrites still need
+explicit confirmation.
