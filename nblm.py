@@ -16,7 +16,7 @@
   nblm -q                     sync, then work the Zotero tag queue: each item (a paper, or one PDF
                               attachment) tagged `nblm` gets a notebook and becomes `nblm:pending`;
                               a later run files its audio back and tags it `nblm:done`
-  nblm -p                     publish the marked notebooks as an unlisted podcast (episodes.json + RSS)
+  nblm -p                     publish the marked notebooks as episode files; the site builds the feed
   nblm --setup                write the config step by step (also offered when it is missing or broken)
 
 Config: ~/.local/share/nblm/config.toml ($NBLM_HOME overrides the folder):
@@ -34,7 +34,6 @@ Data: notebooks/<notebook-id>/ + index.json next to the config; nblm.log holds b
 import argparse
 import fcntl
 import hashlib
-import html
 import json
 import os
 import re
@@ -52,7 +51,6 @@ import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from email.utils import format_datetime
 from functools import cache
 from pathlib import Path
 from urllib.error import HTTPError
@@ -1241,10 +1239,10 @@ def tui() -> None:
     subprocess.run(fzf, input=tui_rows(), text=True)
 
 
-# --- publish: the notebooks in publish.json as an unlisted podcast ---------------------------------
-# Everything goes to the bucket mirror <media>/podcast/ and is copied up with rclone (adds and updates,
-# never deletes): episodes.json + feed.xml at the top, audio, transcript JSON, PDF and Markdown in <notebook>/.
-# The site's podcast/ page renders episodes.json; its /podcast/feed.xml redirects to the bucket's.
+# --- publish: the notebooks in publish.json as episode files ---------------------------------------
+# Audio, transcript JSON/PDF/Markdown and one <stem>.episode.json per episode go to the bucket mirror
+# <media>/podcast/<notebook>/; the site's `mise run podcast:build` turns every episode file into
+# episodes.json + feed.xml and copies the mirror up with rclone (adds and updates, never deletes).
 
 EXT = re.compile(r"\.(pdf|md|epub|txt|docx?)$", re.I)
 
@@ -1343,17 +1341,16 @@ def episodes(group: str | None) -> list[dict]:
 
 
 def publish() -> None:
-    """Write episodes.json, per-episode transcript JSON and feed.xml for the notebooks in publish.json into the
-    bucket mirror next to their audio and transcript PDFs, and copy it all up; the site renders the JSON."""
+    """Write an episode file (<stem>.episode.json) next to each marked notebook's audio and transcripts in the
+    bucket mirror, drop those of unmarked notebooks, and let the site build the feed from them."""
     if not (cfg := config().get("publish")):
         sys.exit(f"publishing needs a [publish] table in {CONFIG} (nblm --setup)")
     lock = (HOME / "publish.lock").open("w")  # ^s in the TUI can start several runs: one at a time, in order
     fcntl.flock(lock, fcntl.LOCK_EX)
     media = Path(cfg["media"]).expanduser() / "podcast"
-    url, cdn = cfg["url"].rstrip("/") + "/", cfg["cdn"].rstrip("/") + "/podcast/"
+    cdn = cfg["cdn"].rstrip("/") + "/podcast/"
     eps = episodes(load()[2])
-    e = html.escape
-    out, items = [], []
+    keep = set()
     for ep in eps:
         a, stem, nb = ep["audio"], ep["audio"].stem, ep["nb"]
         (media / nb).mkdir(parents=True, exist_ok=True)
@@ -1373,75 +1370,26 @@ def publish() -> None:
             ts = [{"speaker": w, "text": t} for w, t in turns(md)]
             (media / nb / f"{stem}.transcript.json").write_text(json.dumps({"id": stem, "turns": ts}, indent=1))
             tr = {k: f"{cdn}{nb}/{stem}.transcript.{k}" for k in ("json", "pdf", "md")}
-        summary = [p.strip() for p in ep["summary"].split("\n\n") if p.strip()]
-        sources = [{"citation": c, "url": u or None} for c, u in ep["sources"]]
-        out.append(
-            {
-                "id": stem,
-                "notebook": {"id": nb, "title": ep["notebook"]},
-                "title": ep["title"],
-                "date": ep["date"].isoformat(timespec="seconds"),
-                "duration": ep["dur"],
-                "audio": audio,
-                "summary": summary,
-                "sources": sources,
-                "transcript": tr,
-            }
-        )
-        srcs = "".join(
-            f"<li>{e(s['citation'])}" + (f' <a href="{e(s["url"])}">link</a>' if s["url"] else "") + "</li>"
-            for s in sources
-        )
-        desc = "".join(f"<p>{e(p)}</p>" for p in summary) + f"<p>Sources:</p><ol>{srcs}</ol><p>{e(DISCLAIMER)}</p>"
-        items.append(
-            f"""<item>
-<title>{e(ep["title"])}</title>
-<guid isPermaLink="false">{stem}</guid>
-<link>{url}#{stem}</link>
-<pubDate>{format_datetime(ep["date"])}</pubDate>
-<enclosure url="{audio["url"]}" length="{size}" type="{audio["type"]}"/>
-<itunes:duration>{ep["dur"]}</itunes:duration>
-<description>{e(desc)}</description>
-</item>"""
-        )
-    note = "Each episode is a NotebookLM conversation about the sources listed under it, with NotebookLM's own"
-    channel = {
-        "title": cfg["title"],
-        "author": cfg.get("author", ""),
-        "url": url,
-        "feed": f"{url}feed.xml",
-        "disclaimer": DISCLAIMER,
-        "note": note + " summary; transcripts are machine transcriptions.",
-        "updated": datetime.now(UTC).isoformat(timespec="seconds"),
-        "count": len(out),
-        "duration": sum(ep["dur"] for ep in eps),
-        "episodes": out,
-    }
-    media.mkdir(parents=True, exist_ok=True)
-    (media / "episodes.json").write_text(json.dumps(channel, indent=1, ensure_ascii=False))
-    icon = urllib.parse.urljoin(url, "../favicon.jpg")
-    built = format_datetime(eps[0]["date"]) if eps else ""
-    (media / "feed.xml").write_text(f"""<?xml version="1.0" encoding="UTF-8"?>
-<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd" xmlns:atom="http://www.w3.org/2005/Atom">
-<channel>
-<title>{e(cfg["title"])}</title>
-<link>{url}</link>
-<atom:link href="{url}feed.xml" rel="self" type="application/rss+xml"/>
-<description>{e(DISCLAIMER)}</description>
-<language>en</language>
-<lastBuildDate>{built}</lastBuildDate>
-<image><url>{icon}</url><title>{e(cfg["title"])}</title><link>{url}</link></image>
-<itunes:image href="{icon}"/>
-<itunes:author>{e(cfg.get("author", ""))}</itunes:author>
-<itunes:explicit>false</itunes:explicit>
-<itunes:category text="Science"/>
-<itunes:block>Yes</itunes:block>
-{chr(10).join(items)}
-</channel>
-</rss>
-""")
-    subprocess.run(["rclone", "copy", str(media), cfg["remote"].rstrip("/") + "/podcast"], check=True)
-    print(f"published {len(eps)} episodes: {url}", file=sys.stderr)
+        f = media / nb / f"{stem}.episode.json"
+        keep.add(f)
+        out = {
+            "id": stem,
+            "kind": "notebooklm",
+            "notebook": {"id": nb, "title": ep["notebook"]},
+            "title": ep["title"],
+            "date": ep["date"].isoformat(timespec="seconds"),
+            "duration": ep["dur"],
+            "audio": audio,
+            "summary": [p.strip() for p in ep["summary"].split("\n\n") if p.strip()],
+            "sources": [{"citation": c, "url": u or None} for c, u in ep["sources"]],
+            "transcript": tr,
+        }
+        f.write_text(json.dumps(out, indent=1, ensure_ascii=False))
+    for f in media.glob("*/*.episode.json"):  # an unmarked notebook leaves the feed; other producers' files stay
+        if f not in keep and json.loads(f.read_text()).get("kind") == "notebooklm":
+            f.unlink()
+    subprocess.run(["mise", "run", "podcast:build"], cwd=Path(cfg["site"]).expanduser(), check=True)
+    print(f"published {len(eps)} NotebookLM episodes", file=sys.stderr)
 
 
 def main() -> None:
