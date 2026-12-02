@@ -299,6 +299,14 @@ TOKENS = ("SNlM0e", "cfb2h", "FdrFJe", "oPEP7c")  # csrf, build label, session i
 FORM = "application/x-www-form-urlencoded;charset=UTF-8"
 
 
+def pname(profile: str) -> str:
+    """The profile's name as Chrome's profile picker shows it, else its folder name."""
+    try:
+        return json.loads((CHROME_DIR / "Local State").read_text())["profile"]["info_cache"][profile]["name"]
+    except (OSError, KeyError, ValueError):
+        return profile
+
+
 def discover(c: Chrome) -> list[Session]:
     """Every account in the profile's switcher: authuser 0, 1, ... until an index falls back to a
     seen account (Google serves authuser 0 for an unused index)."""
@@ -307,7 +315,7 @@ def discover(c: Chrome) -> list[Session]:
         try:
             s = Session(c.profile, str(i)).open()
         except RuntimeError as e:  # one signed-out account must not hide the ones after it
-            print(f"[chrome {c.profile} #{i}] skipped: {e}", file=sys.stderr)
+            print(f"[chrome {pname(c.profile)} #{i}] skipped: {e}", file=sys.stderr)
             continue
         if s.email in seen:
             break
@@ -893,23 +901,27 @@ def row(nb, title, account, backend, sources, audio, url) -> dict:
 def sync() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     index: dict[str, dict] = {}  # keyed by notebook id: one shared with several accounts appears once
+    synced: set[str] = set()  # accounts whose listing worked
     chrome, ent, _ = load()
     for c in chrome:
         try:
             sessions = discover(c)
         except Exception as e:  # e.g. no such Chrome profile, Keychain access refused
-            print(f"[chrome {c.profile}] skipped: {e}", file=sys.stderr)
+            print(f"[chrome {pname(c.profile)}] skipped: {e}", file=sys.stderr)
             continue
         for s in sessions:
             try:
                 sync_web(s, index)
+                synced.add(s.email)
             except (RuntimeError, OSError) as e:
                 print(f"[{s.email}] skipped: {e}", file=sys.stderr)
     for a in ent:
         try:
             sync_enterprise(a, index)
+            synced.add(a.label)
         except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
             print(f"[{a.label}] skipped: {e}", file=sys.stderr)
+    keep_unsynced(index, synced)
     rows = sorted(index.values(), key=lambda r: (r["title"] or "").lower())
     stamp = datetime.now().isoformat(timespec="seconds")
     (OUT / "index.json").write_text(json.dumps({"synced": stamp, "notebooks": rows}, indent=2, ensure_ascii=False))
@@ -933,6 +945,15 @@ def collect(paths: list[str]) -> list[Path]:
     return files
 
 
+def keep_unsynced(index: dict, synced: set[str]) -> None:
+    """Carry over the last index's rows of accounts that did not sync this time (signed out, expired
+    licence), so one failed account does not empty the TUI; a synced account's deleted notebooks drop."""
+    old = json.loads(f.read_text())["notebooks"] if (f := OUT / "index.json").exists() else []
+    for r in old:
+        if r["id"] not in index and not synced & set(r["accounts"]):
+            index[r["id"]] = r
+
+
 def web_account(email: str | None) -> Session:
     """The signed-in Chrome account `email` (any [[chrome]] profile), or the first profile's first account."""
     chrome = load()[0] or [Chrome()]
@@ -940,7 +961,7 @@ def web_account(email: str | None) -> Session:
         try:  # by switcher index, not email: the upload endpoint ignores an email authuser
             found = discover(c) if email else [Session(c.profile, "0").open()]
         except Exception as e:  # e.g. no such profile, Keychain refused
-            print(f"[chrome {c.profile}] {e}", file=sys.stderr)
+            print(f"[chrome {pname(c.profile)}] {e}", file=sys.stderr)
             continue
         if s := next((x for x in found if not email or x.email == email), None):
             return s
