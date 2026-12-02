@@ -1253,7 +1253,6 @@ def episodes(group: str | None) -> list[dict]:
             ts = next((art[i][0] for i in (15, 10) if len(art) > i and isinstance(art[i], list) and art[i]), None)
             info = subprocess.run(["afinfo", str(a)], capture_output=True, text=True).stdout
             dur = round(float(m.group(1))) if (m := re.search(r"estimated duration: ([\d.]+)", info)) else 0
-            md = a.with_name(f"{a.stem}.transcript.md")
             eps.append(
                 {
                     "nb": nb,
@@ -1264,7 +1263,7 @@ def episodes(group: str | None) -> list[dict]:
                     "dur": dur,
                     "summary": summary,
                     "sources": sources,
-                    "transcript": md if md.exists() else None,
+                    "transcript": transcript(a),  # transcribes one never filed to Zotero
                 }
             )
     return sorted(eps, key=lambda e: e["date"], reverse=True)
