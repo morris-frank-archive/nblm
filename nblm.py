@@ -43,11 +43,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import urllib.parse
 import urllib.request
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -223,6 +225,40 @@ def cookies(profile: str, host: str) -> str:
     return "; ".join(f"{k}={v}" for k, v in chrome_cookies(f"https://{host}/", cookie_file=str(jar)).items())
 
 
+PER_ACCOUNT = 8  # notebooks synced at once per account
+BACKOFF = (5, 10)  # seconds before each retry of a 429; Google News throttled 250/500 ms retries (mario #2022)
+LOCK = threading.Lock()  # the sync index, shared by the account threads
+
+
+class Throttled(Exception):
+    """A 429 that outlasted the retries: the account stops for this sync instead of pressing on."""
+
+
+def patient(send):
+    """send() again after each BACKOFF on a 429; Throttled once they run out."""
+    for wait in (*BACKOFF, None):
+        try:
+            return send()
+        except HTTPError as e:
+            if e.code != 429:
+                raise
+            if wait is None:
+                raise Throttled(f"429 from {urllib.parse.urlsplit(e.url).hostname}") from None
+            time.sleep(wait)
+
+
+def each(fn, items) -> None:
+    """fn over items, PER_ACCOUNT at once; Throttled cancels the rest and propagates."""
+    with ThreadPoolExecutor(PER_ACCOUNT) as ex:
+        futures = [ex.submit(fn, i) for i in items]
+        for f in futures:
+            try:
+                f.result()
+            except Throttled:
+                ex.shutdown(cancel_futures=True)
+                raise
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
         return None
@@ -255,8 +291,9 @@ class Session:
             h = {"Cookie": cookies(self.profile, host), "User-Agent": UA, "X-Same-Domain": "1", "Origin": self.origin}
             if ctype:
                 h["Content-Type"] = ctype
+            req = Request(url, data=data, headers=h | (headers or {}))
             try:
-                with _opener.open(Request(url, data=data, headers=h | (headers or {})), timeout=300) as r:
+                with patient(lambda req=req: _opener.open(req, timeout=300)) as r:
                     if out is not None:
                         out.update({k.lower(): v for k, v in r.headers.items()})
                     return r.read()
@@ -350,19 +387,25 @@ def sync_web(s: Session, index: dict) -> None:
     nbs = (s.rpc("wXbhsf", [None, 1, None, [2]]) or [None])[0] or []
     print(f"[{s.email}] {len(nbs)} notebooks", file=sys.stderr)
     mine = set(json.loads(f.read_text())) if (f := OUT / "created.json").exists() else set()
-    for n in nbs:
-        # n: [title, sources [[[id], name, meta, ...]], id, emoji, _, meta, ...]
+
+    def one(n):  # n: [title, sources [[[id], name, meta, ...]], id, emoji, _, meta, ...]
         try:
             sync_web_one(s, n, index, mine)
+        except Throttled:
+            raise
         except Exception as e:
             print(f"  {n[0] if n else n}: {type(e).__name__}: {e}", file=sys.stderr)
+
+    each(one, nbs)
 
 
 def sync_web_one(s: Session, n: list, index: dict, mine: set) -> None:
     title, sources, nb = n[0], n[1] or [], n[2]
-    if nb in index:
-        index[nb]["accounts"].append(s.email)
-        return
+    with LOCK:  # claim it, so an account sharing it does not sync it too
+        if nb in index:
+            index[nb]["accounts"].append(s.email)
+            return
+        r = index[nb] = row(nb, title, s.email, "web", len(sources), [], f"{WEB}/notebook/{nb}?authuser={s.email}")
     d = OUT / nb
     d.mkdir(exist_ok=True)
     (d / "notebook.json").write_text(json.dumps({"raw": n}, indent=1, ensure_ascii=False))
@@ -378,7 +421,7 @@ def sync_web_one(s: Session, n: list, index: dict, mine: set) -> None:
             (d / "summary.txt").write_text(text + "\n")
     except (RuntimeError, OSError) as e:
         print(f"  {title}: summary: {e}", file=sys.stderr)
-    r = index[nb] = row(nb, title, s.email, "web", len(sources), audio, f"{WEB}/notebook/{nb}?authuser={s.email}")
+    r["audio"] = [str(p.relative_to(OUT)) for p in audio]
     print(f"  {title}{f'  [{len(audio)} audio]' if audio else ''}", file=sys.stderr)
     keys = sorted({m.group(1) for src in sources if isinstance(src[1], str) and (m := ZKEY.match(src[1]))})
     if (group := load()[2]) and keys:
@@ -499,7 +542,7 @@ def api(a: Enterprise, method: str, path: str, body=None, data: bytes | None = N
         data, h["Content-Type"] = json.dumps(body).encode(), "application/json"
     url = f"https://{a.endpoint or a.location}-discoveryengine.googleapis.com/{path}"
     try:
-        with urlopen(Request(url, data=data, method=method, headers=h), timeout=120) as r:
+        with patient(lambda: urlopen(Request(url, data=data, method=method, headers=h), timeout=120)) as r:
             return json.loads(r.read() or b"{}")
     except HTTPError as e:
         text = e.read().decode()
@@ -545,18 +588,25 @@ def sync_enterprise(a: Enterprise, index: dict) -> None:
         if not (page := r.get("nextPageToken")):
             break
     print(f"[{a.label} · {a.project}] {len(nbs)} enterprise notebooks", file=sys.stderr)
-    for n in nbs:
+
+    def one(n):
         try:
             sync_enterprise_one(a, web, n, index)
+        except Throttled:
+            raise
         except Exception as e:
             print(f"  {n.get('notebookId')}: {type(e).__name__}: {e}", file=sys.stderr)
+
+    each(one, nbs)
 
 
 def sync_enterprise_one(a: Enterprise, web: Session | None, n: dict, index: dict) -> None:
     nb = n["notebookId"]
-    if nb in index:
-        index[nb]["accounts"].append(a.label)
-        return
+    with LOCK:  # claim it, so an account sharing it does not sync it too
+        if nb in index:
+            index[nb]["accounts"].append(a.label)
+            return
+        index[nb] = row(nb, n.get("title"), a.label, "enterprise", 0, [], ent_url(a, nb))
     try:
         n = api(a, "GET", f"{a.base}/{nb}")
     except RuntimeError as e:
@@ -574,7 +624,8 @@ def sync_enterprise_one(a: Enterprise, web: Session | None, n: dict, index: dict
             audio = [p for art in arts if (p := web_audio(web, art, d))]
         except (RuntimeError, OSError) as e:
             print(f"  {title}: artifacts: {e}", file=sys.stderr)
-    r = index[nb] = row(nb, title, a.label, "enterprise", len(body.get("sources", [])), audio, ent_url(a, nb))
+    r = index[nb]
+    r |= {"title": title, "sources": len(body.get("sources", [])), "audio": [str(p.relative_to(OUT)) for p in audio]}
     print(f"  {title}{f'  [{len(audio)} audio]' if audio else ''}", file=sys.stderr)
     if group := load()[2]:
         keys = sorted({m.group(1) for src in body.get("sources", []) if (m := ZKEY.match(src.get("title", "")))})
@@ -901,26 +952,27 @@ def row(nb, title, account, backend, sources, audio, url) -> dict:
 def sync() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
     index: dict[str, dict] = {}  # keyed by notebook id: one shared with several accounts appears once
-    synced: set[str] = set()  # accounts whose listing worked
+    synced: set[tuple[str, str]] = (
+        set()
+    )  # (backend, account) whose listing worked: a web and an enterprise account can share an email
     chrome, ent, _ = load()
+    jobs = [(("enterprise", a.label), sync_enterprise, a) for a in ent]
     for c in chrome:
         try:
-            sessions = discover(c)
+            jobs += [(("web", s.email), sync_web, s) for s in discover(c)]
         except Exception as e:  # e.g. no such Chrome profile, Keychain access refused
             print(f"[chrome {pname(c.profile)}] skipped: {e}", file=sys.stderr)
-            continue
-        for s in sessions:
-            try:
-                sync_web(s, index)
-                synced.add(s.email)
-            except (RuntimeError, OSError) as e:
-                print(f"[{s.email}] skipped: {e}", file=sys.stderr)
-    for a in ent:
+
+    def account(job):
+        name, fn, acc = job
         try:
-            sync_enterprise(a, index)
-            synced.add(a.label)
-        except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
-            print(f"[{a.label}] skipped: {e}", file=sys.stderr)
+            fn(acc, index)
+            synced.add(name)
+        except (RuntimeError, OSError, subprocess.CalledProcessError, Throttled) as e:
+            print(f"[{name[1]}] skipped: {e}", file=sys.stderr)
+
+    with ThreadPoolExecutor(max(len(jobs), 1)) as ex:  # accounts side by side, each PER_ACCOUNT wide
+        list(ex.map(account, jobs))
     keep_unsynced(index, synced)
     rows = sorted(index.values(), key=lambda r: (r["title"] or "").lower())
     stamp = datetime.now().isoformat(timespec="seconds")
@@ -945,12 +997,12 @@ def collect(paths: list[str]) -> list[Path]:
     return files
 
 
-def keep_unsynced(index: dict, synced: set[str]) -> None:
+def keep_unsynced(index: dict, synced: set[tuple[str, str]]) -> None:
     """Carry over the last index's rows of accounts that did not sync this time (signed out, expired
     licence), so one failed account does not empty the TUI; a synced account's deleted notebooks drop."""
     old = json.loads(f.read_text())["notebooks"] if (f := OUT / "index.json").exists() else []
     for r in old:
-        if r["id"] not in index and not synced & set(r["accounts"]):
+        if r["id"] not in index and not synced & {(r["backend"], a) for a in r["accounts"]}:
             index[r["id"]] = r
 
 
