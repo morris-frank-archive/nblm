@@ -26,7 +26,8 @@ Config: ~/.local/share/nblm/config.toml ($NBLM_HOME overrides the folder):
   [[enterprise]]  a gcloud account + project on the NotebookLM Enterprise API (v1alpha, Pre-GA);
                   creates the notebook when -a names its email
   [zotero]        the team Zotero group (key, or $ZOTERO_API_KEY): PATH may be a zotero.org / zotero://
-                  collection or item link, and audio overviews are filed back as Audio Recordings
+                  collection or item link, and audio overviews are filed back as Audio Recordings;
+                  personal = true also works the key owner's own library
   [publish]       page URL, bucket mirror, rclone remote and CDN of the podcast
 Data: notebooks/<notebook-id>/ + index.json next to the config; nblm.log holds background runs.
 """
@@ -422,9 +423,9 @@ def sync_web_one(s: Session, n: list, index: dict, mine: set) -> None:
     r["audio"] = [str(p.relative_to(OUT)) for p in audio]
     print(f"  {title}{f'  [{len(audio)} audio]' if audio else ''}", file=sys.stderr)
     keys = sorted({m.group(1) for src in sources if isinstance(src[1], str) and (m := ZKEY.match(src[1]))})
-    if (group := load()[2]) and keys:
+    if load()[2] and keys:
         try:
-            r["zotero"] = [{"key": k, "url": zotero_url(group, k)} for k in keys]
+            r["zotero"] = [{"key": k, "url": zotero_url(lib_of(k), k)} for k in keys]
             if audio and nb in mine:  # only notebooks nblm created (created.json); hand-made ones stay untouched
                 try:  # link-public, so the URL filed in Zotero opens for the team
                     web_share(s, nb)
@@ -432,7 +433,8 @@ def sync_web_one(s: Session, n: list, index: dict, mine: set) -> None:
                     print(f"  {title}: not shared: {e}", file=sys.stderr)
                 summary = f.read_text().strip() if (f := d / "summary.txt").exists() else ""
                 names = {a[0]: a[1] for a in arts}
-                writeback(group, keys, audio, names, d, f"{WEB}/notebook/{nb}", "NotebookLM", summary)
+                for lib, ks in by_lib(keys).items():
+                    writeback(lib, ks, audio, names, d, f"{WEB}/notebook/{nb}", "NotebookLM", summary)
         except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
             print(f"  {title}: zotero: {e}", file=sys.stderr)
 
@@ -625,14 +627,15 @@ def sync_enterprise_one(a: Enterprise, web: Session | None, n: dict, index: dict
     r = index[nb]
     r |= {"title": title, "sources": len(body.get("sources", [])), "audio": [str(p.relative_to(OUT)) for p in audio]}
     print(f"  {title}{f'  [{len(audio)} audio]' if audio else ''}", file=sys.stderr)
-    if group := load()[2]:
+    if load()[2]:
         keys = sorted({m.group(1) for src in body.get("sources", []) if (m := ZKEY.match(src.get("title", "")))})
         names = {art[0]: art[1] for art in arts}
         try:
-            r["zotero"] = [{"key": k, "url": zotero_url(group, k)} for k in keys]
+            r["zotero"] = [{"key": k, "url": zotero_url(lib_of(k), k)} for k in keys]
             if keys and audio:
                 share(a, nb)
-                writeback(group, keys, audio, names, d, r["url"], "NotebookLM Enterprise")
+                for lib, ks in by_lib(keys).items():
+                    writeback(lib, ks, audio, names, d, r["url"], "NotebookLM Enterprise")
         except (RuntimeError, OSError) as e:
             print(f"  {title}: zotero: {e}", file=sys.stderr)
 
@@ -665,24 +668,63 @@ def zot(method: str, path: str, body=None, data: bytes | None = None, headers=No
         raise RuntimeError(f"zotero {method} {path}: {e.code} {e.read().decode()[:300]}") from None
 
 
+# A library is an API path: "/groups/<id>" (the team group) or "/users/<id>" (the key owner's own).
+
+
+@cache
+def me() -> dict:
+    """The key owner: {"userID", "username", ...}."""
+    return zot("GET", "/keys/current")
+
+
+def libraries() -> list[str]:
+    """The libraries the queue works: the group, then the key owner's own if `personal = true`."""
+    libs = [f"/groups/{g}"] if (g := load()[2]) else []
+    return libs + ([f"/users/{me()['userID']}"] if config().get("zotero", {}).get("personal") else [])
+
+
 @cache
 def zotero_slug(group: str) -> str:
     return re.sub(r"\W+", "_", zot("GET", f"/groups/{group}")["data"]["name"].strip().lower())
 
 
-def zotero_url(group: str, key: str) -> str:
+def zotero_url(lib: str, key: str) -> str:
+    if lib.startswith("/users/"):
+        return f"https://www.zotero.org/{me()['username']}/items/{key}/library"
+    group = lib.rsplit("/", 1)[1]
     return f"https://www.zotero.org/groups/{group}/{zotero_slug(group)}/items/{key}/library"
 
 
 def zotero_ref(arg: str) -> tuple[str, str, str] | None:
-    """(group, 'collections'|'items', key) for a zotero.org or zotero://select link, else None."""
-    m = re.search(r"groups/(\d+)/(?:[^/]+/)?(collections|items)/([A-Z0-9]{8})", arg)
-    return m.groups() if m and ("zotero.org" in arg or arg.startswith("zotero://")) else None
+    """(library, 'collections'|'items', key) for a zotero.org or zotero://select link, else None. A link
+    without groups/<id> (zotero.org/<username>/... or zotero://select/library/...) is the key owner's own."""
+    if not ("zotero.org" in arg or arg.startswith("zotero://")):
+        return None
+    if m := re.search(r"groups/(\d+)/(?:[^/]+/)?(collections|items)/([A-Z0-9]{8})", arg):
+        return f"/groups/{m[1]}", m[2], m[3]
+    if m := re.search(r"(?:zotero\.org/[^/]+|select/library)/(collections|items)/([A-Z0-9]{8})", arg):
+        return f"/users/{me()['userID']}", m[1], m[2]
+    return None
 
 
-def zotero_pdfs(group: str, kind: str, key: str, into: Path) -> tuple[str, list[Path]]:
+LIBS = OUT / "libraries.json"  # item key -> library, for keys fetched from outside the group
+
+
+def lib_of(key: str) -> str:
+    """The library a notebook source came from: recorded by zotero_pdfs, else the group (older notebooks)."""
+    return (json.loads(LIBS.read_text()) if LIBS.exists() else {}).get(key) or f"/groups/{load()[2]}"
+
+
+def by_lib(keys: list[str]) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for k in keys:
+        out.setdefault(lib_of(k), []).append(k)
+    return out
+
+
+def zotero_pdfs(lib: str, kind: str, key: str, into: Path) -> tuple[str, list[Path]]:
     """Download the main PDF of each item behind a collection or item link; returns (name, files)."""
-    g = f"/groups/{group}"
+    g = lib
     if kind == "items":
         items, name = [zot("GET", f"{g}/items/{key}")], None
     else:
@@ -709,6 +751,9 @@ def zotero_pdfs(group: str, kind: str, key: str, into: Path) -> tuple[str, list[
         f = into / f"{label}.pdf"
         f.write_bytes(zot("GET", f"{g}/items/{pdf['key']}/file", raw=True))
         files.append(f)
+        if g.startswith("/users/"):
+            OUT.mkdir(parents=True, exist_ok=True)
+            LIBS.write_text(json.dumps({**(json.loads(LIBS.read_text()) if LIBS.exists() else {}), d["key"]: g}))
     return name or key, files
 
 
@@ -817,7 +862,7 @@ def relate(g: str, key: str, other: str) -> None:
 
 
 def writeback(
-    group: str, keys: list[str], audio: list[Path], names: dict, d: Path, nb_url: str, label: str, summary: str = ""
+    lib: str, keys: list[str], audio: list[Path], names: dict, d: Path, nb_url: str, label: str, summary: str = ""
 ) -> None:
     """File each audio overview as its own Zotero item: an "Audio Recording" whose URL is the notebook,
     holding the audio and its transcript, and Related both ways to every paper the notebook used. One
@@ -829,7 +874,7 @@ def writeback(
         raise RuntimeError("cappy is not installed; it writes the transcripts (see the cappy skill)")
     done_f = d / "zotero.json"
     done = json.loads(done_f.read_text()) if done_f.exists() else {}
-    g = f"/groups/{group}"
+    g = lib
     for src in audio:
         if (rec := done.get(src.name)) and rec.get("complete"):
             continue
@@ -897,11 +942,11 @@ def filed(g: str, key: str) -> bool:
     )
 
 
-def queue(group: str, account: str | None, focus: str | None, lang: str) -> None:
+def queue(lib: str, account: str | None, focus: str | None, lang: str) -> None:
     """The Zotero tag queue: an item (paper or single attachment) tagged `nblm` gets a notebook and
     becomes `nblm:pending`; once the sync before this has filed its audio, it becomes `nblm:done`.
     queue.json maps item key -> notebook id."""
-    g, state_f = f"/groups/{group}", OUT / "queue.json"
+    g, state_f = lib, OUT / "queue.json"
     state = json.loads(state_f.read_text()) if state_f.exists() else {}
     idx = OUT / "index.json"
     audio = {r["id"]: r["audio"] for r in json.loads(idx.read_text())["notebooks"]} if idx.exists() else {}
@@ -923,7 +968,7 @@ def queue(group: str, account: str | None, focus: str | None, lang: str) -> None
                             file=sys.stderr,
                         )
                 elif tag == "nblm":
-                    nb = state.get(key) or create(account, [zotero_url(group, key)], None, focus, lang)[1]
+                    nb = state.get(key) or create(account, [zotero_url(lib, key)], None, focus, lang)[1]
                     state[key] = nb
                     state_f.write_text(json.dumps(state, indent=1))
                     retag(g, key, tag, "nblm:pending")
@@ -1289,7 +1334,7 @@ def source(name: str, group: str | None, lib: tuple[dict, dict]) -> tuple[str, s
     title = m.group(1) if (m := re.match(r".+? - \d{4} - (.+)", name)) else ""  # Zotero's "Author - Year - Title"
     k = m.group(1) if (m := ZKEY.match(name)) else by.get(norm(name)) or by.get(norm(title))
     if group and k in top:
-        return cite(top[k]), zotero_url(group, k)
+        return cite(top[k]), zotero_url(f"/groups/{group}", k)
     name = name.split(" -- ")[0]  # shadow-library names: "Title -- Authors -- ... -- isbn -- md5 -- archive"
     clean = EXT.sub("", re.sub(r"^#+\s*|\*", "", ZKEY.sub("", name))).replace("_", " ").strip()
     return clean, name if name.startswith("https://") else ""
@@ -1438,9 +1483,10 @@ def main() -> None:
     if args.sync or args.queue or not (OUT / "index.json").exists():
         sync()
     if args.queue:
-        if not (group := load()[2]):
+        if not load()[2]:
             sys.exit("-q needs [zotero] group")
-        queue(group, args.account, args.focus, args.lang)
+        for lib in libraries():
+            queue(lib, args.account, args.focus, args.lang)
     if not (args.sync or args.queue):
         config()  # a broken config is set up before the TUI, not inside a background ^r
         tui()

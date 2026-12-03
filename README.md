@@ -38,7 +38,8 @@ One PEP 723 script, run by `uv`, so nothing but `uv` needs installing.
 - **New notebooks from files**: a folder, files, or a Zotero collection or item link (its PDFs).
   It uploads them, waits for processing, starts the audio overview with your focus and opens it.
 - **A Zotero queue**: items tagged `nblm` get a notebook; a later run files the audio back as an
-  Audio Recording, with its transcript, related to every paper it used.
+  Audio Recording, with its transcript, related to every paper it used. It works the group, and
+  your own library too with `personal = true` under `[zotero]`.
 - **An unlisted podcast** of the notebooks you mark, published to a bucket with rclone.
 
 It never deletes or edits a remote notebook.
