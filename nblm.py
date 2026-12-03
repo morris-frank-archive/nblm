@@ -1348,6 +1348,17 @@ def preview(nb: str) -> None:
             print(f"  · {s}")
     if (f := d / "summary.txt").exists():
         print(f"\n{b('Summary')}\n{plain(f.read_text().strip())}")
+    try:  # artifact id (the audio file's stem) -> its title
+        titles = {a[0]: a[1] for a in json.loads((d / "artifacts.json").read_text())["raw"]}
+    except (OSError, ValueError, LookupError, TypeError):
+        titles = {}
+    for rel in n["audio"]:
+        a = OUT / rel
+        print(f"\n{b(titles.get(a.stem) or a.stem)}\n{a}")
+        if (t := a.with_name(f"{a.stem}.transcript.md")).exists():
+            print(t)
+            for who, line in turns(t):
+                print(f"{who}: {line}")
 
 
 def mark(nb: str) -> None:
