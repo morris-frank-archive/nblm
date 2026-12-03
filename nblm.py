@@ -15,7 +15,8 @@
   nblm -s                     sync every account's notebooks, no TUI
   nblm -q                     sync, then work the Zotero tag queue: each item (a paper, or one PDF
                               attachment) tagged `nblm` gets a notebook and becomes `nblm:pending`;
-                              a later run files its audio back and tags it `nblm:done`
+                              a later run files its audio back and tags it `nblm:done`; an account
+                              at its daily audio limit passes the item to the next signed-in one
   nblm -b                     backfill: file the audio of every notebook whose sources are all papers
                               already in one Zotero library, and tag those papers `nblm:done`
   nblm -p                     publish the marked notebooks as episode files; the site builds the feed
@@ -235,6 +236,23 @@ class Throttled(Exception):
     """A 429 that outlasted the retries: the account stops for this sync instead of pressing on."""
 
 
+class AudioLimit(RuntimeError):
+    """The account's daily Audio Overview limit: the queue moves on to the next account."""
+
+
+UI_ERRORS = {2: "daily Audio Overview limit"}  # UserDisplayableError codes, as the web app words them
+
+
+def rpc_error(rpcid: str, detail) -> RuntimeError:
+    """The exception for a failed batchexecute call; detail is e[5]: [code, _, [[ErrorInfo type, [reason]]]]."""
+    if m := re.search(r"UserDisplayableError', \[\[None, \[\[(\d+)\]\]", str(detail)):
+        code = int(m[1])
+        why = UI_ERRORS.get(code, f"UserDisplayableError {code}")
+        return (AudioLimit if code == 2 else RuntimeError)(f"{rpcid}: {why}")
+    why = re.findall(r"'([A-Z_]{4,})'", str(detail)) or [str(detail)[:200]]
+    return RuntimeError(f"{rpcid}: {', '.join(why)}")
+
+
 def patient(send):
     """send() again after each BACKOFF on a 429; Throttled once they run out."""
     for wait in (*BACKOFF, None):
@@ -326,9 +344,8 @@ class Session:
         raw = self.get(f"{self.origin}{self.prefix}/_/LabsTailwindUi/data/batchexecute?{qs}", body, FORM).decode()
         for e in json.loads(raw.split("\n", 1)[1]):  # strip the )]}' guard line
             if e[:2] == ["wrb.fr", rpcid]:
-                if e[2] is None:  # e[5]: [code, _, [[ErrorInfo type, [reason]]]]
-                    why = re.findall(r"'([A-Z_]{4,})'", str(e[5])) or [str(e[5])[:200]]
-                    raise RuntimeError(f"{rpcid}: {', '.join(why)}")
+                if e[2] is None:
+                    raise rpc_error(rpcid, e[5])
                 return json.loads(e[2])
         raise RuntimeError(f"{rpcid}: unexpected response")
 
@@ -524,7 +541,12 @@ def web_create(s: Session, files: list[Path], title: str, focus: str | None, lan
         [[1, 25, 4, 8, 10, 14, 2, 3, 6]],
     ]
     opts = [focus or "", 2, None, [[i] for i in ids], lang, None, 1]
-    art = s.rpc("R7cb6c", [ctx, nb, [None, None, 1, [[[i]] for i in ids], None, None, [None, opts]]])
+    try:
+        art = s.rpc("R7cb6c", [ctx, nb, [None, None, 1, [[[i]] for i in ids], None, None, [None, opts]]])
+    except AudioLimit:  # delete it, or the retry on the next account leaves a duplicate without audio
+        s.rpc("WWINqb", [[nb], [2]])
+        print(f"[{s.email}] deleted notebook {nb}: daily Audio Overview limit", file=sys.stderr)
+        raise
     print(f"audio overview: started {art[0][0]}", file=sys.stderr)
     return nb
 
@@ -944,10 +966,11 @@ def filed(g: str, key: str) -> bool:
     )
 
 
-def queue(lib: str, account: str | None, focus: str | None, lang: str) -> None:
+def queue(lib: str, accounts: list[str], focus: str | None, lang: str) -> None:
     """The Zotero tag queue: an item (paper or single attachment) tagged `nblm` gets a notebook and
     becomes `nblm:pending`; once the sync before this has filed its audio, it becomes `nblm:done`.
-    queue.json maps item key -> notebook id."""
+    queue.json maps item key -> notebook id. An account at its daily Audio Overview limit is dropped
+    from `accounts` and the item goes to the next; with none left it waits for the next run."""
     g, state_f = lib, OUT / "queue.json"
     state = json.loads(state_f.read_text()) if state_f.exists() else {}
     idx = OUT / "index.json"
@@ -970,7 +993,15 @@ def queue(lib: str, account: str | None, focus: str | None, lang: str) -> None:
                             file=sys.stderr,
                         )
                 elif tag == "nblm":
-                    nb = state.get(key) or create(account, [zotero_url(lib, key)], None, focus, lang)[1]
+                    nb = state.get(key)
+                    while not nb and accounts:
+                        try:
+                            nb = create(accounts[0], [zotero_url(lib, key)], None, focus, lang)[1]
+                        except AudioLimit:
+                            print(f"queue: {accounts.pop(0)} at its daily Audio Overview limit", file=sys.stderr)
+                    if not nb:
+                        print(f"queue: {key} {title}: every account at its limit; next run", file=sys.stderr)
+                        continue
                     state[key] = nb
                     state_f.write_text(json.dumps(state, indent=1))
                     retag(g, key, tag, "nblm:pending")
@@ -1545,8 +1576,9 @@ def main() -> None:
     if args.queue:
         if not load()[2]:
             sys.exit("-q needs [zotero] group")
+        accounts = [args.account] if args.account else [s.email for c in load()[0] for s in discover(c)]
         for lib in libraries():
-            queue(lib, args.account, args.focus, args.lang)
+            queue(lib, accounts, args.focus, args.lang)
     if not (args.sync or args.queue):
         config()  # a broken config is set up before the TUI, not inside a background ^r
         tui()

@@ -44,7 +44,7 @@ One PEP 723 script, run by `uv`, so nothing but `uv` needs installing.
   library get their audio filed the same way, and those papers are tagged `nblm:done`.
 - **An unlisted podcast** of the notebooks you mark, published to a bucket with rclone.
 
-It never deletes or edits a remote notebook.
+It never deletes or edits a remote notebook, except one it just created whose audio hit the daily limit.
 
 ## Install
 
