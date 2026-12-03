@@ -21,6 +21,8 @@
                               already in one Zotero library, and tag those papers `nblm:done`
   nblm -p                     publish the marked notebooks as episode files; the site builds the feed
   nblm --setup                write the config step by step (also offered when it is missing or broken)
+  nblm --limits               each account's audio overviews in the last 24 h and, at its daily limit,
+                              when it is expected back (an estimate: 24 h after the hit)
 
 Config: ~/.local/share/nblm/config.toml ($NBLM_HOME overrides the folder):
   [[chrome]]      a Chrome profile; every Google account in its account switcher is synced from
@@ -241,6 +243,44 @@ class AudioLimit(RuntimeError):
 
 
 UI_ERRORS = {2: "daily Audio Overview limit"}  # UserDisplayableError codes, as the web app words them
+
+
+LIMITS = HOME / "limits.json"  # per account: audio overviews started in the last DAY, last limit hit
+DAY = timedelta(hours=24)  # assumed rolling window: Google does not say when the daily limit lifts
+
+
+def note_audio(email: str, limited: bool = False) -> None:
+    """Ledger an audio overview started on `email`, or its daily limit hit."""
+    with LOCK:
+        d = json.loads(LIMITS.read_text()) if LIMITS.exists() else {}
+        a, now = d.setdefault(email, {}), datetime.now(UTC)
+        a["started"] = [t for t in a.get("started", []) if now - datetime.fromisoformat(t) < DAY]
+        if limited:
+            a["limited"] = now.isoformat(timespec="seconds")
+        else:
+            a["started"].append(now.isoformat(timespec="seconds"))
+        LIMITS.write_text(json.dumps(d, indent=1))
+
+
+def free_at(a: dict) -> datetime | None:
+    """When an account at its limit is expected to take audio again: DAY after the hit; None if not limited."""
+    return datetime.fromisoformat(a["limited"]) + DAY if "limited" in a else None
+
+
+def limits(now: datetime | None = None) -> list[str]:
+    """One line per ledgered account: audio started in the last DAY, and its limit state."""
+    now, d = now or datetime.now(UTC), json.loads(LIMITS.read_text()) if LIMITS.exists() else {}
+    lines = []
+    for email, a in sorted(d.items()):
+        n = sum(now - datetime.fromisoformat(t) < DAY for t in a.get("started", []))
+        free = free_at(a)
+        state = (
+            f"limit hit {(free - DAY).astimezone():%a %H:%M}, est. free {free.astimezone():%a %H:%M}"
+            if free and free > now
+            else "available"
+        )
+        lines.append(f"{email:32} {n:2} audio in 24 h   {state}")
+    return lines
 
 
 def rpc_error(rpcid: str, detail) -> RuntimeError:
@@ -544,9 +584,11 @@ def web_create(s: Session, files: list[Path], title: str, focus: str | None, lan
     try:
         art = s.rpc("R7cb6c", [ctx, nb, [None, None, 1, [[[i]] for i in ids], None, None, [None, opts]]])
     except AudioLimit:  # delete it, or the retry on the next account leaves a duplicate without audio
+        note_audio(s.email, limited=True)
         s.rpc("WWINqb", [[nb], [2]])
         print(f"[{s.email}] deleted notebook {nb}: daily Audio Overview limit", file=sys.stderr)
         raise
+    note_audio(s.email)
     print(f"audio overview: started {art[0][0]}", file=sys.stderr)
     return nb
 
@@ -1544,6 +1586,7 @@ def main() -> None:
     ap.add_argument("-b", "--backfill", action="store_true", help="file audio of notebooks built from Zotero papers")
     ap.add_argument("-p", "--publish", action="store_true", help="publish the marked notebooks as an unlisted podcast")
     ap.add_argument("--setup", action="store_true", help="write the config step by step")
+    ap.add_argument("--limits", action="store_true", help="each account's audio in the last 24 h and limit state")
     for hidden in ("--rows", "--new"):  # the TUI's own calls
         ap.add_argument(hidden, action="store_true", help=argparse.SUPPRESS)
     for hidden in ("--preview", "--mark"):
@@ -1560,6 +1603,8 @@ def main() -> None:
     if args.setup:
         setup()
         return
+    if args.limits:
+        return print("\n".join(limits()) or "no audio ledgered yet")
     if args.publish:
         return publish()
     if args.backfill:
@@ -1577,6 +1622,11 @@ def main() -> None:
         if not load()[2]:
             sys.exit("-q needs [zotero] group")
         accounts = [args.account] if args.account else [s.email for c in load()[0] for s in discover(c)]
+        led = json.loads(LIMITS.read_text()) if LIMITS.exists() and not args.account else {}
+        resting = [a for a in accounts if (f := free_at(led.get(a, {}))) and f > datetime.now(UTC)]
+        accounts = [a for a in accounts if a not in resting]
+        if resting:
+            print(f"queue: at the daily audio limit, skipped: {', '.join(resting)}", file=sys.stderr)
         for lib in libraries():
             queue(lib, accounts, args.focus, args.lang)
     if not (args.sync or args.queue):
