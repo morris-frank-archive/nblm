@@ -40,6 +40,8 @@ One PEP 723 script, run by `uv`, so nothing but `uv` needs installing.
 - **A Zotero queue**: items tagged `nblm` get a notebook; a later run files the audio back as an
   Audio Recording, with its transcript, related to every paper it used. It works the group, and
   your own library too with `personal = true` under `[zotero]`.
+- **A Zotero backfill** (`nblm -b`): notebooks whose every source is a paper already in one Zotero
+  library get their audio filed the same way, and those papers are tagged `nblm:done`.
 - **An unlisted podcast** of the notebooks you mark, published to a bucket with rclone.
 
 It never deletes or edits a remote notebook.

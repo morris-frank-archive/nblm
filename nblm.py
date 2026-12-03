@@ -16,6 +16,8 @@
   nblm -q                     sync, then work the Zotero tag queue: each item (a paper, or one PDF
                               attachment) tagged `nblm` gets a notebook and becomes `nblm:pending`;
                               a later run files its audio back and tags it `nblm:done`
+  nblm -b                     backfill: file the audio of every notebook whose sources are all papers
+                              already in one Zotero library, and tag those papers `nblm:done`
   nblm -p                     publish the marked notebooks as episode files; the site builds the feed
   nblm --setup                write the config step by step (also offered when it is missing or broken)
 
@@ -977,6 +979,50 @@ def queue(lib: str, account: str | None, focus: str | None, lang: str) -> None:
                 print(f"queue: {key} {title}: {type(e).__name__}: {e}", file=sys.stderr)
 
 
+def mark_done(g: str, key: str) -> None:
+    item = zot("GET", f"{g}/items/{key}")
+    tags = [t for t in item["data"]["tags"] if t["tag"] not in ("nblm", "nblm:pending", "nblm:done")]
+    hdr = {"If-Unmodified-Since-Version": str(item["version"])}
+    zot("PATCH", f"{g}/items/{key}", {"tags": [*tags, {"tag": "nblm:done"}]}, headers=hdr, raw=True)
+
+
+def backfill() -> None:
+    """File the audio of notebooks made before the queue, or by hand. Only a notebook whose every source is
+    a paper already in one library qualifies, so nothing else it was built from reaches Zotero. Remote
+    notebooks stay untouched (not shared), so a filed URL opens only for those it was shared with."""
+    libs = {lib: zotero_library(lib) for lib in libraries()}
+    index = {n["id"]: n for n in json.loads((OUT / "index.json").read_text())["notebooks"]}
+    for d in sorted(p for p in OUT.iterdir() if p.is_dir()):
+        audio = sorted(p for p in d.iterdir() if MIME.get(p.suffix[1:], "").startswith("audio/"))
+        done = json.loads(f.read_text()) if (f := d / "zotero.json").exists() else {}
+        if all(done.get(a.name, {}).get("complete") for a in audio) or not (f := d / "notebook.json").exists():
+            continue
+        j, n = json.loads(f.read_text()), index.get(d.name, {})
+        if "raw" in j:  # web: raw[1] = [[id, name, ...], ...]
+            raw = j["raw"]
+            srcs = (raw[1] if isinstance(raw, list) and len(raw) > 1 else None) or []
+            names = [s[1] for s in srcs if isinstance(s[1], str)]
+        else:
+            names = [s.get("title", "") for s in j.get("sources", [])]
+        hits = {lib: [match(s, z) for s in names] for lib, z in libs.items()}
+        lib = next((lib for lib, ks in hits.items() if names and all(ks)), None)
+        if not lib:
+            continue
+        keys = sorted(set(hits[lib]))
+        arts = json.loads(f.read_text())["raw"] if (f := d / "artifacts.json").exists() else []
+        arts = {a[0]: a[1] for a in arts if isinstance(a, list) and len(a) > 1} if isinstance(arts, list) else {}
+        summary = f.read_text().strip() if (f := d / "summary.txt").exists() else ""
+        web = n.get("backend", "web") == "web"
+        url = f"{WEB}/notebook/{d.name}" if web else n.get("url", "")
+        try:
+            writeback(lib, keys, audio, arts, d, url, "NotebookLM" if web else "NotebookLM Enterprise", summary)
+            for k in keys:
+                mark_done(lib, k)
+            print(f"backfill: {n.get('title') or d.name}: {lib} {', '.join(keys)}", file=sys.stderr)
+        except (RuntimeError, OSError, subprocess.CalledProcessError) as e:
+            print(f"backfill: {n.get('title') or d.name}: {e}", file=sys.stderr)
+
+
 # --- sync ---------------------------------------------------------------------------------------
 
 
@@ -1297,16 +1343,16 @@ def norm(s: str) -> str:
     return re.sub(r"[^a-z0-9]", "", re.sub(r" \(\d+\)$", "", EXT.sub("", s.lower())))
 
 
-def zotero_library(group: str) -> tuple[dict, dict]:
+def zotero_library(lib: str) -> tuple[dict, dict]:
     """(top item key -> data, normalized title or attachment filename -> top item key), read-only."""
 
     def every(path: str) -> list[dict]:
         out: list[dict] = []
-        while page := zot("GET", f"/groups/{group}/{path}&limit=100&start={len(out)}"):
+        while page := zot("GET", f"{lib}/{path}&limit=100&start={len(out)}"):
             out += page
         return out
 
-    top = {i["key"]: i["data"] for i in every("items/top?")}
+    top = {i["key"]: i["data"] for i in every("items/top?") if i["data"]["itemType"] != "audioRecording"}
     by = {norm(d.get("title", "")): k for k, d in top.items()}
     for a in every("items?itemType=attachment"):
         if (d := a["data"]).get("parentItem") in top and d.get("filename"):
@@ -1328,11 +1374,18 @@ def cite(d: dict) -> str:
     )
 
 
-def source(name: str, group: str | None, lib: tuple[dict, dict]) -> tuple[str, str]:
-    """(citation, Zotero link) for a source in the group library, else (its cleaned name, its URL or '')."""
+def match(name: str, lib: tuple[dict, dict]) -> str | None:
+    """The top item a notebook source was made from: its key prefix, title or attachment filename."""
     top, by = lib
     title = m.group(1) if (m := re.match(r".+? - \d{4} - (.+)", name)) else ""  # Zotero's "Author - Year - Title"
     k = m.group(1) if (m := ZKEY.match(name)) else by.get(norm(name)) or by.get(norm(title))
+    return k if k in top else None
+
+
+def source(name: str, group: str | None, lib: tuple[dict, dict]) -> tuple[str, str]:
+    """(citation, Zotero link) for a source in the group library, else (its cleaned name, its URL or '')."""
+    top, _ = lib
+    k = match(name, lib)
     if group and k in top:
         return cite(top[k]), zotero_url(f"/groups/{group}", k)
     name = name.split(" -- ")[0]  # shadow-library names: "Title -- Authors -- ... -- isbn -- md5 -- archive"
@@ -1342,7 +1395,7 @@ def source(name: str, group: str | None, lib: tuple[dict, dict]) -> tuple[str, s
 
 def episodes(group: str | None) -> list[dict]:
     index = {n["id"]: n for n in json.loads((OUT / "index.json").read_text())["notebooks"]}
-    lib = zotero_library(group) if group and zkey() else ({}, {})
+    lib = zotero_library(f"/groups/{group}") if group and zkey() else ({}, {})
     eps = []
     for nb in published():
         d = OUT / nb
@@ -1453,6 +1506,7 @@ def main() -> None:
     ap.add_argument(
         "-q", "--queue", action="store_true", help="sync, then create notebooks for Zotero items tagged nblm"
     )
+    ap.add_argument("-b", "--backfill", action="store_true", help="file audio of notebooks built from Zotero papers")
     ap.add_argument("-p", "--publish", action="store_true", help="publish the marked notebooks as an unlisted podcast")
     ap.add_argument("--setup", action="store_true", help="write the config step by step")
     for hidden in ("--rows", "--new"):  # the TUI's own calls
@@ -1473,6 +1527,8 @@ def main() -> None:
         return
     if args.publish:
         return publish()
+    if args.backfill:
+        return backfill()
     if args.paths:
         try:
             _, _, url = create(args.account, args.paths, args.title, args.focus, args.lang)

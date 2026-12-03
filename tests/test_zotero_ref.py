@@ -21,3 +21,16 @@ class ZoteroRef(unittest.TestCase):
 
     def test_not_zotero(self):
         self.assertIsNone(nblm.zotero_ref("papers/groups/42/items/ABCD1234"))
+
+
+class Match(unittest.TestCase):
+    lib = ({"ABCD1234": {}, "WXYZ9876": {}}, {"lifeanddeath": "ABCD1234", "elife46923v1pdf": "WXYZ9876"})
+
+    def test_key_title_filename(self):
+        self.assertEqual(nblm.match("ABCD1234 · Sokol 2022 · Life.pdf", self.lib), "ABCD1234")
+        self.assertEqual(nblm.match("Sokol et al. - 2022 - Life and death", self.lib), "ABCD1234")
+        self.assertEqual(nblm.match("elife-46923-v1.pdf.pdf", self.lib), "WXYZ9876")
+
+    def test_unknown(self):
+        self.assertIsNone(nblm.match("2026-01-15 Bayer meeting.md", self.lib))
+        self.assertIsNone(nblm.match("ZZZZ9999 · gone.pdf", self.lib))
