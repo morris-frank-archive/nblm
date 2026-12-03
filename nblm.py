@@ -851,7 +851,9 @@ def transcript(a: Path) -> Path:
     """Speaker-labelled Markdown transcript via cappy (OpenRouter), with its provenance frontmatter."""
     dst = a.with_name(f"{a.stem}.transcript.md")
     if not dst.exists():
-        out = subprocess.run(["cappy", "recording", "transcribe", str(a)], check=True, capture_output=True, text=True)
+        out = subprocess.run(["cappy", "recording", "transcribe", str(a)], capture_output=True, text=True)
+        if out.returncode:  # cappy's stderr says why (exit 4: sign-in or config), the bare status does not
+            raise RuntimeError(f"cappy transcribe exit {out.returncode}: {out.stderr.strip()[-300:]}")
         dst.write_text(out.stdout)
     return dst
 
