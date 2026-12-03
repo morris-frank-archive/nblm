@@ -1316,8 +1316,8 @@ def tui_rows() -> str:
     for n in notebooks():
         z = n.get("zotero", [])
         # Zotero red #CC2936: ● audio filed back, ○ built from papers but nothing filed yet
-        filed = "●" if (OUT / n["id"] / "zotero.json").exists() else "○"
-        zot = f"\033[38;2;204;41;54m{filed} zot\033[0m" if z else "     "
+        filed = (OUT / n["id"] / "zotero.json").exists()  # backfilled ones have no index link, only this
+        zot = f"\033[38;2;204;41;54m{'●' if filed else '○'} zot\033[0m" if z or filed else "     "
         mark = "\033[38;2;238;128;42m\uf09e rss\033[0m" if n["id"] in pub else "     "  # feed-icon orange
         when = f"\033[2m{datetime.fromtimestamp(n['created']):%Y-%m-%d}\033[0m"
         shown = f"{when}  \uf0f6 {n['sources']:>3}  ♪ {len(n['audio']):>2}  {zot}  {mark}  {n['title'] or '(untitled)'}"
