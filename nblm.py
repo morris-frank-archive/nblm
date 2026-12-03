@@ -1046,6 +1046,11 @@ def queue(lib: str, accounts: list[str], focus: str | None, lang: str) -> None:
                         continue
                     state[key] = nb
                     state_f.write_text(json.dumps(state, indent=1))
+                    idx = json.loads((f := OUT / "index.json").read_text())  # TUI shows it as a paper before the sync
+                    for r in idx["notebooks"]:
+                        if r["id"] == nb:
+                            r["zotero"] = [{"key": key, "url": zotero_url(lib, key)}]
+                    f.write_text(json.dumps(idx, indent=2, ensure_ascii=False))
                     retag(g, key, tag, "nblm:pending")
                     print(f"queue: {key} {title}: notebook {nb}", file=sys.stderr)
             except (Exception, SystemExit) as e:  # SystemExit: collect() on a missing path
@@ -1310,12 +1315,12 @@ def tui_rows() -> str:
     pub, rows = published(), []
     for n in notebooks():
         z = n.get("zotero", [])
-        filed = "filed" if (OUT / n["id"] / "zotero.json").exists() else ("paper" if z else "")
-        mark = "\033[32m● pub\033[0m" if n["id"] in pub else "     "
+        # Zotero red #CC2936: ● audio filed back, ○ built from papers but nothing filed yet
+        filed = "●" if (OUT / n["id"] / "zotero.json").exists() else "○"
+        zot = f"\033[38;2;204;41;54m{filed} zot\033[0m" if z else "     "
+        mark = "\033[38;2;238;128;42m\uf09e rss\033[0m" if n["id"] in pub else "     "  # feed-icon orange
         when = f"\033[2m{datetime.fromtimestamp(n['created']):%Y-%m-%d}\033[0m"
-        shown = (
-            f"{when}  {n['sources']:>3} src  {len(n['audio']):>2} ♪  {filed:<5}  {mark}  {n['title'] or '(untitled)'}"
-        )
+        shown = f"{when}  \uf0f6 {n['sources']:>3}  ♪ {len(n['audio']):>2}  {zot}  {mark}  {n['title'] or '(untitled)'}"
         audio = str(OUT / n["audio"][0]) if n["audio"] else ""
         rows.append("\t".join([n["url"], audio, " ".join(x["url"] for x in z), n["id"], shown]))
     return "\n".join(rows)
