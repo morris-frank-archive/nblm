@@ -993,7 +993,11 @@ def backfill() -> None:
     libs = {lib: zotero_library(lib) for lib in libraries()}
     index = {n["id"]: n for n in json.loads((OUT / "index.json").read_text())["notebooks"]}
     for d in sorted(p for p in OUT.iterdir() if p.is_dir()):
-        audio = sorted(p for p in d.iterdir() if MIME.get(p.suffix[1:], "").startswith("audio/"))
+        audio = sorted(  # zotero-*.m4a: compact()'s upload copy of a WAV, not its own overview
+            p
+            for p in d.iterdir()
+            if MIME.get(p.suffix[1:], "").startswith("audio/") and not p.name.startswith("zotero-")
+        )
         done = json.loads(f.read_text()) if (f := d / "zotero.json").exists() else {}
         if all(done.get(a.name, {}).get("complete") for a in audio) or not (f := d / "notebook.json").exists():
             continue
