@@ -7,8 +7,9 @@
 
   nblm                        the TUI (fzf), newest first: enter opens a notebook, ^p plays its audio,
                               ^z opens its paper, ^s marks it for the podcast and publishes in the
-                              background, ^n creates a notebook from a pasted link, file or folder,
-                              ^r syncs every account
+                              background, ^v revoices its audio in fresh voices (cappy speech revoice;
+                              edit <audio>.revoiced.md to cut lines), ^n creates a notebook from a
+                              pasted link, file or folder, ^r syncs every account
   nblm PATH [PATH ...]        create a notebook from the files (a folder = all its files, a Zotero
                               collection or item link = its PDFs)
        [-t TITLE] [-f EPISODE_FOCUS] [-l LANG] [-a ACCOUNT]
@@ -1362,10 +1363,25 @@ def preview(nb: str) -> None:
     for rel in n["audio"]:
         a = OUT / rel
         print(f"\n{b(titles.get(a.stem) or a.stem)}\n{a}")
+        if (r := a.with_name(f"{a.stem}.revoiced.mp3")).exists():  # ^v's, beside its editable .revoiced.md
+            print(r)
         if (t := a.with_name(f"{a.stem}.transcript.md")).exists():
             print(t)
             for who, line in turns(t):
                 print(f"{who}: {line}")
+
+
+def revoice(nb: str) -> None:
+    """^v: the notebook's first audio overview spoken again by cappy in a fresh cast of voices.
+    It speaks <stem>.revoiced.md, a copy of the transcript made once, so a line edited out there
+    stays out of every later revoicing; cappy writes <stem>.revoiced.mp3 beside it."""
+    n = next((x for x in notebooks() if x["id"] == nb), None)
+    if not n or not n["audio"]:
+        sys.exit("revoice: this notebook has no audio overview")
+    a = OUT / n["audio"][0]
+    if not (md := a.with_name(f"{a.stem}.revoiced.md")).exists():
+        shutil.copy2(transcript(a), md)
+    subprocess.run(["cappy", "speech", "revoice", str(md)], check=True)
 
 
 def mark(nb: str) -> None:
@@ -1412,7 +1428,8 @@ def tui() -> None:
     synced = (
         json.loads(f.read_text()).get("synced", "")[:16].replace("T", " ") if (f := OUT / "index.json").exists() else ""
     )
-    head = f"enter open · ^p play · ^z paper · ^s podcast · ^n new · ^r sync (last {synced or 'never'}) · log {LOG}"
+    head = "enter open · ^p play · ^z paper · ^s podcast · ^v revoice · ^n new"
+    head += f" · ^r sync (last {synced or 'never'}) · log {LOG}"
     fzf = ["fzf", "--ansi", "-d", "\t", "--with-nth", "5", "--tiebreak", "index", "--header", head]
     fzf += ["--preview", f"{me} --preview {{4}}", "--preview-window", "right,50%,wrap"]
     fzf += ["--track", "--id-nth", "4"]  # keep the cursor on its notebook across reloads
@@ -1420,6 +1437,7 @@ def tui() -> None:
     fzf += ["--bind", "ctrl-p:execute-silent([ -n {2} ] && afplay {2} >/dev/null 2>&1 &)"]
     fzf += ["--bind", "ctrl-z:execute-silent([ -n {3} ] && open $(echo {3} | cut -d' ' -f1))"]
     fzf += ["--bind", f"ctrl-s:execute-silent({me} --mark {{4}})+reload({me} --rows)+refresh-preview"]
+    fzf += ["--bind", f"ctrl-v:execute-silent({me} --revoice {{4}} >>{shlex.quote(str(LOG))} 2>&1 &)"]
     fzf += ["--bind", f"ctrl-n:execute({me} --new)+reload({me} --rows)"]
     fzf += ["--bind", f"ctrl-r:reload({me} -s 2>>{shlex.quote(str(LOG))}; {me} --rows)"]
     subprocess.run(fzf, input=tui_rows(), text=True)
@@ -1607,7 +1625,7 @@ def main() -> None:
     ap.add_argument("--limits", action="store_true", help="each account's audio in the last 24 h and limit state")
     for hidden in ("--rows", "--new"):  # the TUI's own calls
         ap.add_argument(hidden, action="store_true", help=argparse.SUPPRESS)
-    for hidden in ("--preview", "--mark"):
+    for hidden in ("--preview", "--mark", "--revoice"):
         ap.add_argument(hidden, metavar="ID", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.rows:
@@ -1616,6 +1634,8 @@ def main() -> None:
         return preview(args.preview)
     if args.mark:
         return mark(args.mark)
+    if args.revoice:
+        return revoice(args.revoice)
     if args.new:
         return new()
     if args.setup:
