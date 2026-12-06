@@ -1454,7 +1454,7 @@ def tui() -> None:
     head = "enter play · ^o web · ^z paper · ^s podcast · ^v revoice · ^n new"
     head += f" · ^r sync (last {synced or 'never'}) · log {LOG}"
     fzf = ["fzf", "--ansi", "-d", "\t", "--with-nth", "5", "--tiebreak", "index", "--header", head]
-    fzf += ["--preview", f"{me} --preview {{4}}", "--preview-window", "right,50%,wrap"]
+    fzf += ["--preview", f"{me} --preview {{4}}", "--preview-window", "right,50%,wrap,<120(up,70%,wrap)"]
     fzf += ["--track", "--id-nth", "4"]  # keep the cursor on its notebook across reloads
     fzf += ["--bind", f"enter:execute({me} --play {{4}})"]
     fzf += ["--bind", "ctrl-o:execute-silent(open {1})"]
