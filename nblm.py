@@ -5,11 +5,12 @@
 # ///
 """nblm: NotebookLM notebooks from every signed-in account in one place; create one from files.
 
-  nblm                        the TUI (fzf), newest first: enter opens a notebook, ^p plays its audio,
-                              ^z opens its paper, ^s marks it for the podcast and publishes in the
-                              background, ^v revoices its audio in fresh voices (cappy speech revoice;
-                              edit <audio>.revoiced.md to cut lines), ^n creates a notebook from a
-                              pasted link, file or folder, ^r syncs every account
+  nblm                        the TUI (fzf), newest first: enter plays its audio in the default player
+                              (several: pick one first), ^o opens it on the web, ^z opens its paper,
+                              ^s marks it for the podcast and publishes in the background, ^v revoices
+                              its audio in fresh voices (cappy speech revoice; edit
+                              <audio>.revoiced.md to cut lines), ^n creates a notebook from a pasted
+                              link, file or folder, ^r syncs every account
   nblm PATH [PATH ...]        create a notebook from the files (a folder = all its files, a Zotero
                               collection or item link = its PDFs)
        [-t TITLE] [-f EPISODE_FOCUS] [-l LANG] [-a ACCOUNT]
@@ -1371,6 +1372,28 @@ def preview(nb: str) -> None:
                 print(f"{who}: {line}")
 
 
+def play(nb: str) -> None:
+    """enter: open the notebook's audio in the default player; with several (revoicings count), pick one in fzf."""
+    n = next((x for x in notebooks() if x["id"] == nb), None)
+    try:
+        titles = {a[0]: a[1] for a in json.loads((OUT / nb / "artifacts.json").read_text())["raw"]}
+    except (OSError, ValueError, LookupError, TypeError):
+        titles = {}
+    opts = []
+    for rel in n["audio"] if n else []:
+        a = OUT / rel
+        opts.append((a, titles.get(a.stem) or a.stem))
+        if (v := a.with_name(f"{a.stem}.revoiced.mp3")).exists():
+            opts.append((v, f"{titles.get(a.stem) or a.stem} (revoiced)"))
+    if len(opts) > 1:
+        rows = "\n".join(f"{a}\t{t}" for a, t in opts)
+        pick = ["fzf", "-d", "\t", "--with-nth", "2", "--header", "enter play · esc back"]
+        out = subprocess.run(pick, input=rows, text=True, stdout=subprocess.PIPE).stdout
+        opts = [(Path(out.split("\t")[0]), "")] if out.strip() else []
+    if opts:
+        subprocess.run(["open", str(opts[0][0])])
+
+
 def revoice(nb: str) -> None:
     """^v: the notebook's first audio overview spoken again by cappy in a fresh cast of voices.
     It speaks <stem>.revoiced.md, a copy of the transcript made once, so a line edited out there
@@ -1428,13 +1451,13 @@ def tui() -> None:
     synced = (
         json.loads(f.read_text()).get("synced", "")[:16].replace("T", " ") if (f := OUT / "index.json").exists() else ""
     )
-    head = "enter open · ^p play · ^z paper · ^s podcast · ^v revoice · ^n new"
+    head = "enter play · ^o web · ^z paper · ^s podcast · ^v revoice · ^n new"
     head += f" · ^r sync (last {synced or 'never'}) · log {LOG}"
     fzf = ["fzf", "--ansi", "-d", "\t", "--with-nth", "5", "--tiebreak", "index", "--header", head]
     fzf += ["--preview", f"{me} --preview {{4}}", "--preview-window", "right,50%,wrap"]
     fzf += ["--track", "--id-nth", "4"]  # keep the cursor on its notebook across reloads
-    fzf += ["--bind", "enter:execute-silent(open {1})"]
-    fzf += ["--bind", "ctrl-p:execute-silent([ -n {2} ] && afplay {2} >/dev/null 2>&1 &)"]
+    fzf += ["--bind", f"enter:execute({me} --play {{4}})"]
+    fzf += ["--bind", "ctrl-o:execute-silent(open {1})"]
     fzf += ["--bind", "ctrl-z:execute-silent([ -n {3} ] && open $(echo {3} | cut -d' ' -f1))"]
     fzf += ["--bind", f"ctrl-s:execute-silent({me} --mark {{4}})+reload({me} --rows)+refresh-preview"]
     fzf += ["--bind", f"ctrl-v:execute-silent({me} --revoice {{4}} >>{shlex.quote(str(LOG))} 2>&1 &)"]
@@ -1625,7 +1648,7 @@ def main() -> None:
     ap.add_argument("--limits", action="store_true", help="each account's audio in the last 24 h and limit state")
     for hidden in ("--rows", "--new"):  # the TUI's own calls
         ap.add_argument(hidden, action="store_true", help=argparse.SUPPRESS)
-    for hidden in ("--preview", "--mark", "--revoice"):
+    for hidden in ("--preview", "--mark", "--revoice", "--play"):
         ap.add_argument(hidden, metavar="ID", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.rows:
@@ -1636,6 +1659,8 @@ def main() -> None:
         return mark(args.mark)
     if args.revoice:
         return revoice(args.revoice)
+    if args.play:
+        return play(args.play)
     if args.new:
         return new()
     if args.setup:
