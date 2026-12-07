@@ -1537,7 +1537,8 @@ def source(name: str, group: str | None, lib: tuple[dict, dict]) -> tuple[str, s
 
 def episodes(group: str | None) -> list[dict]:
     index = {n["id"]: n for n in json.loads((OUT / "index.json").read_text())["notebooks"]}
-    lib = zotero_library(f"/groups/{group}") if group and zkey() else ({}, {})
+    libs = {lib: zotero_library(lib) for lib in libraries()} if zkey() else {}
+    lib = libs.get(f"/groups/{group}", ({}, {}))  # citations link the group only: a personal item's link is private
     eps = []
     for nb in published():
         d = OUT / nb
@@ -1557,7 +1558,7 @@ def episodes(group: str | None) -> list[dict]:
             s[1] for s in (raw[1] if isinstance(raw, list) and len(raw) > 1 else None) or [] if isinstance(s[1], str)
         ]
         sources = list(dict.fromkeys(source(s, group, lib) for s in names))
-        paper = paper_title(names, lib)
+        paper = next(filter(None, (paper_title(names, x) for x in libs.values())), None)
         for rel in n["audio"]:
             a = OUT / rel
             art = arts.get(a.stem, [])
