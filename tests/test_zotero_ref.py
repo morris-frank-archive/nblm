@@ -34,3 +34,15 @@ class Match(unittest.TestCase):
     def test_unknown(self):
         self.assertIsNone(nblm.match("2026-01-15 Bayer meeting.md", self.lib))
         self.assertIsNone(nblm.match("ZZZZ9999 · gone.pdf", self.lib))
+
+
+class PaperTitle(unittest.TestCase):
+    lib = ({"ABCD1234": {"title": "Life and death"}, "WXYZ9876": {}}, {})
+
+    def test_one_paper(self):
+        self.assertEqual(nblm.paper_title(["ABCD1234 · Sokol 2022 · Life.pdf"], self.lib), "Life and death")
+
+    def test_several_untitled_or_unknown(self):
+        self.assertIsNone(nblm.paper_title(["ABCD1234 · a.pdf", "WXYZ9876 · b.pdf"], self.lib))
+        self.assertIsNone(nblm.paper_title(["WXYZ9876 · b.pdf"], self.lib))
+        self.assertIsNone(nblm.paper_title(["notes.md"], self.lib))

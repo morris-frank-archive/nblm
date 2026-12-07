@@ -1518,6 +1518,12 @@ def match(name: str, lib: tuple[dict, dict]) -> str | None:
     return k if k in top else None
 
 
+def paper_title(names: list[str], lib: tuple[dict, dict]) -> str | None:
+    """The Zotero title of the paper a one-source notebook was made from."""
+    k = match(names[0], lib) if len(names) == 1 else None
+    return lib[0][k].get("title") or None if k else None
+
+
 def source(name: str, group: str | None, lib: tuple[dict, dict]) -> tuple[str, str]:
     """(citation, Zotero link) for a source in the group library, else (its cleaned name, its URL or '')."""
     top, _ = lib
@@ -1551,6 +1557,7 @@ def episodes(group: str | None) -> list[dict]:
             s[1] for s in (raw[1] if isinstance(raw, list) and len(raw) > 1 else None) or [] if isinstance(s[1], str)
         ]
         sources = list(dict.fromkeys(source(s, group, lib) for s in names))
+        paper = paper_title(names, lib)
         for rel in n["audio"]:
             a = OUT / rel
             art = arts.get(a.stem, [])
@@ -1563,7 +1570,7 @@ def episodes(group: str | None) -> list[dict]:
                     "nb": nb,
                     "notebook": n["title"] or "",
                     "audio": a,
-                    "title": (art[1] if len(art) > 1 and art[1] else None) or n["title"] or a.stem,
+                    "title": paper or (art[1] if len(art) > 1 and art[1] else None) or n["title"] or a.stem,
                     "date": datetime.fromtimestamp(ts or a.stat().st_mtime, UTC),
                     "dur": dur,
                     "summary": summary,
