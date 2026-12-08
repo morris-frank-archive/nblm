@@ -1579,7 +1579,7 @@ def episodes(group: str | None) -> list[dict]:
         sources = list(dict.fromkeys(source(s, group, libs) for s in names))
         paper = next(filter(None, (paper_title(names, x) for x in libs.values())), None)
         for rel in n["audio"]:
-            if rel.endswith(".revoiced.mp3"):  # a folder listing finds the revoicing beside its original
+            if rel.endswith(".revoiced.mp3") or "/zotero-" in rel:  # a revoicing or upload copy beside its original
                 continue
             a = OUT / rel
             if (v := a.with_name(f"{a.stem}.revoiced.mp3")).exists():  # ^v's revoicing replaces it, under its id
