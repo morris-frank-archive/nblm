@@ -11,7 +11,8 @@
                               its audio in fresh voices (cappy speech revoice; edit
                               <audio>.revoiced.md to cut lines), ^e edits a published episode's
                               notes and tags (the site's podcast:note), ^n creates a notebook from a pasted
-                              link, file or folder, ^r syncs every account
+                              link, file or folder, ^t works the Zotero tag queue (nblm -q) in the
+                              background, ^r syncs every account
   nblm PATH [PATH ...]        create a notebook from the files (a folder = all its files, a Zotero
                               collection or item link = its PDFs)
        [-t TITLE] [-f EPISODE_FOCUS] [-l LANG] [-a ACCOUNT]
@@ -1474,7 +1475,7 @@ def tui() -> None:
     synced = (
         json.loads(f.read_text()).get("synced", "")[:16].replace("T", " ") if (f := OUT / "index.json").exists() else ""
     )
-    head = "enter play · ^o web · ^z paper · ^s podcast · ^e notes · ^v revoice · ^n new"
+    head = "enter play · ^o web · ^z paper · ^s podcast · ^e notes · ^v revoice · ^n new · ^t queue"
     head += f" · ^r sync (last {synced or 'never'}) · log {LOG}"
     fzf = ["fzf", "--ansi", "-d", "\t", "--with-nth", "5", "--tiebreak", "index", "--header", head]
     fzf += ["--preview", f"{me} --preview {{4}}", "--preview-window", "right,50%,wrap,<120(up,70%,wrap)"]
@@ -1485,6 +1486,7 @@ def tui() -> None:
     fzf += ["--bind", f"ctrl-s:execute-silent({me} --mark {{4}})+reload({me} --rows)+refresh-preview"]
     fzf += ["--bind", f"ctrl-e:execute({me} --note {{4}})"]
     fzf += ["--bind", f"ctrl-v:execute-silent({me} --revoice {{4}} >>{shlex.quote(str(LOG))} 2>&1 &)"]
+    fzf += ["--bind", f"ctrl-t:execute-silent({me} -q >>{shlex.quote(str(LOG))} 2>&1 &)"]  # Zotero tag queue
     fzf += ["--bind", f"ctrl-n:execute({me} --new)+reload({me} --rows)"]
     fzf += ["--bind", f"ctrl-r:reload({me} -s 2>>{shlex.quote(str(LOG))}; {me} --rows)"]
     subprocess.run(fzf, input=tui_rows(), text=True)
