@@ -1524,12 +1524,16 @@ def paper_title(names: list[str], lib: tuple[dict, dict]) -> str | None:
     return lib[0][k].get("title") or None if k else None
 
 
-def source(name: str, group: str | None, lib: tuple[dict, dict]) -> tuple[str, str]:
-    """(citation, Zotero link) for a source in the group library, else (its cleaned name, its URL or '')."""
-    top, _ = lib
-    k = match(name, lib)
-    if group and k in top:
-        return cite(top[k]), zotero_url(f"/groups/{group}", k)
+def source(name: str, group: str | None, libs: dict[str, tuple[dict, dict]]) -> tuple[str, str]:
+    """(citation, DOI or group Zotero link) for a source in any library, else (its cleaned name, its URL or '')."""
+    for lib, top_by in libs.items():
+        if k := match(name, top_by):
+            d = top_by[0][k]
+            m = re.search(r"^DOI:\s*(\S+)", d.get("extra", ""), re.M | re.I)
+            doi = d.get("DOI") or (m.group(1) if m else "")
+            # a personal item's Zotero link is private, a DOI is not
+            url = f"https://doi.org/{doi}" if doi else zotero_url(lib, k) if lib == f"/groups/{group}" else ""
+            return cite(d), url
     name = name.split(" -- ")[0]  # shadow-library names: "Title -- Authors -- ... -- isbn -- md5 -- archive"
     clean = EXT.sub("", re.sub(r"^#+\s*|\*", "", ZKEY.sub("", name))).replace("_", " ").strip()
     return clean, name if name.startswith("https://") else ""
@@ -1538,7 +1542,6 @@ def source(name: str, group: str | None, lib: tuple[dict, dict]) -> tuple[str, s
 def episodes(group: str | None) -> list[dict]:
     index = {n["id"]: n for n in json.loads((OUT / "index.json").read_text())["notebooks"]}
     libs = {lib: zotero_library(lib) for lib in libraries()} if zkey() else {}
-    lib = libs.get(f"/groups/{group}", ({}, {}))  # citations link the group only: a personal item's link is private
     eps = []
     for nb in published():
         d = OUT / nb
@@ -1557,7 +1560,7 @@ def episodes(group: str | None) -> list[dict]:
         names = [
             s[1] for s in (raw[1] if isinstance(raw, list) and len(raw) > 1 else None) or [] if isinstance(s[1], str)
         ]
-        sources = list(dict.fromkeys(source(s, group, lib) for s in names))
+        sources = list(dict.fromkeys(source(s, group, libs) for s in names))
         paper = next(filter(None, (paper_title(names, x) for x in libs.values())), None)
         for rel in n["audio"]:
             a = OUT / rel
