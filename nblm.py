@@ -886,7 +886,7 @@ def turns(md: Path) -> list[list[str]]:
 def transcript_pdf(md: Path, title: str, note: str) -> Path:
     """The Markdown transcript as a plain A4 PDF (Inter, speaker gutter) that Zotero's reader opens; needs typst."""
     dst = md.with_suffix(".pdf")
-    if not dst.exists():
+    if not dst.exists() or dst.stat().st_mtime < md.stat().st_mtime:  # a .revoiced.md is edited
         with tempfile.TemporaryDirectory() as t:
             (Path(t) / "t.json").write_text(json.dumps({"title": title, "note": note, "turns": turns(md)}))
             (Path(t) / "t.typ").write_text(TRANSCRIPT_TYP)
@@ -1398,7 +1398,8 @@ def play(nb: str) -> None:
 def revoice(nb: str) -> None:
     """^v: the notebook's first audio overview spoken again by cappy in a fresh cast of voices.
     It speaks <stem>.revoiced.md, a copy of the transcript made once, so a line edited out there
-    stays out of every later revoicing; cappy writes <stem>.revoiced.mp3 beside it."""
+    stays out of every later revoicing, and a `voices:` block in its front matter (speaker: Fish voice id)
+    pins those speakers instead of drawing them; cappy writes <stem>.revoiced.mp3 beside it."""
     n = next((x for x in notebooks() if x["id"] == nb), None)
     if not n or not n["audio"]:
         sys.exit("revoice: this notebook has no audio overview")
@@ -1406,6 +1407,8 @@ def revoice(nb: str) -> None:
     if not (md := a.with_name(f"{a.stem}.revoiced.md")).exists():
         shutil.copy2(transcript(a), md)
     subprocess.run(["cappy", "speech", "revoice", str(md)], check=True)
+    if nb in published():  # a podcast episode takes its revoicing at once
+        publish()
 
 
 def mark(nb: str) -> None:
@@ -1576,8 +1579,15 @@ def episodes(group: str | None) -> list[dict]:
         sources = list(dict.fromkeys(source(s, group, libs) for s in names))
         paper = next(filter(None, (paper_title(names, x) for x in libs.values())), None)
         for rel in n["audio"]:
+            if rel.endswith(".revoiced.mp3"):  # a folder listing finds the revoicing beside its original
+                continue
             a = OUT / rel
-            art = arts.get(a.stem, [])
+            if (v := a.with_name(f"{a.stem}.revoiced.mp3")).exists():  # ^v's revoicing replaces it, under its id
+                a, md = v, v.with_suffix(".md")
+            else:
+                md = transcript(a)  # transcribes one never filed to Zotero
+            stem = a.stem.removesuffix(".revoiced")
+            art = arts.get(stem, [])
             # web artifact: art[15] = [created s, ns], art[10] = [updated s, ns] (observed 2026-11-25)
             ts = next((art[i][0] for i in (15, 10) if len(art) > i and isinstance(art[i], list) and art[i]), None)
             info = subprocess.run(["afinfo", str(a)], capture_output=True, text=True).stdout
@@ -1585,14 +1595,15 @@ def episodes(group: str | None) -> list[dict]:
             eps.append(
                 {
                     "nb": nb,
+                    "id": stem,
                     "notebook": n["title"] or "",
                     "audio": a,
-                    "title": paper or (art[1] if len(art) > 1 and art[1] else None) or n["title"] or a.stem,
+                    "title": paper or (art[1] if len(art) > 1 and art[1] else None) or n["title"] or stem,
                     "date": datetime.fromtimestamp(ts or a.stat().st_mtime, UTC),
                     "dur": dur,
                     "summary": summary,
                     "sources": sources,
-                    "transcript": transcript(a),  # transcribes one never filed to Zotero
+                    "transcript": md,
                 }
             )
     return sorted(eps, key=lambda e: e["date"], reverse=True)
@@ -1610,7 +1621,7 @@ def publish() -> None:
     eps = episodes(load()[2])
     keep = set()
     for ep in eps:
-        a, stem, nb = ep["audio"], ep["audio"].stem, ep["nb"]
+        a, stem, nb = ep["audio"], ep["id"], ep["nb"]
         (media / nb).mkdir(parents=True, exist_ok=True)
         if not (dst := media / nb / a.name).exists() or dst.stat().st_size != a.stat().st_size:
             shutil.copy2(a, dst)
@@ -1624,7 +1635,7 @@ def publish() -> None:
         if md := ep["transcript"]:
             pdf = transcript_pdf(md, ep["title"], "Transcript of an " + DISCLAIMER[0].lower() + DISCLAIMER[1:])
             shutil.copy2(pdf, media / nb / f"{stem}.transcript.pdf")
-            shutil.copy2(md, media / nb / md.name)
+            shutil.copy2(md, media / nb / f"{stem}.transcript.md")
             ts = [{"speaker": w, "text": t} for w, t in turns(md)]
             (media / nb / f"{stem}.transcript.json").write_text(json.dumps({"id": stem, "turns": ts}, indent=1))
             tr = {k: f"{cdn}{nb}/{stem}.transcript.{k}" for k in ("json", "pdf", "md")}
