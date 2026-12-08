@@ -9,7 +9,8 @@
                               (several: pick one first), ^o opens it on the web, ^z opens its paper,
                               ^s marks it for the podcast and publishes in the background, ^v revoices
                               its audio in fresh voices (cappy speech revoice; edit
-                              <audio>.revoiced.md to cut lines), ^n creates a notebook from a pasted
+                              <audio>.revoiced.md to cut lines), ^e edits a published episode's
+                              notes and tags (the site's podcast:note), ^n creates a notebook from a pasted
                               link, file or folder, ^r syncs every account
   nblm PATH [PATH ...]        create a notebook from the files (a folder = all its files, a Zotero
                               collection or item link = its PDFs)
@@ -1413,6 +1414,17 @@ def mark(nb: str) -> None:
     background("-p")
 
 
+def note(nb: str) -> None:
+    """^e: edit the published episode's notes and tags with the site's podcast:note, which rebuilds the feed."""
+    cfg = config().get("publish") or {}
+    eps = sorted((Path(cfg.get("media", "/nonexistent")).expanduser() / "podcast" / nb).glob("*.episode.json"))
+    if not eps:
+        input("not published yet: ^s first. [enter]")
+        return
+    stem = eps[0].name.removesuffix(".episode.json")
+    subprocess.run(["mise", "run", "podcast:note", stem], cwd=Path(cfg["site"]).expanduser())
+
+
 def background(*args: str) -> None:
     """Run nblm with `args` detached from the TUI, output appended to nblm.log."""
     with LOG.open("a") as log:
@@ -1451,7 +1463,7 @@ def tui() -> None:
     synced = (
         json.loads(f.read_text()).get("synced", "")[:16].replace("T", " ") if (f := OUT / "index.json").exists() else ""
     )
-    head = "enter play · ^o web · ^z paper · ^s podcast · ^v revoice · ^n new"
+    head = "enter play · ^o web · ^z paper · ^s podcast · ^e notes · ^v revoice · ^n new"
     head += f" · ^r sync (last {synced or 'never'}) · log {LOG}"
     fzf = ["fzf", "--ansi", "-d", "\t", "--with-nth", "5", "--tiebreak", "index", "--header", head]
     fzf += ["--preview", f"{me} --preview {{4}}", "--preview-window", "right,50%,wrap,<120(up,70%,wrap)"]
@@ -1460,6 +1472,7 @@ def tui() -> None:
     fzf += ["--bind", "ctrl-o:execute-silent(open {1})"]
     fzf += ["--bind", "ctrl-z:execute-silent([ -n {3} ] && open $(echo {3} | cut -d' ' -f1))"]
     fzf += ["--bind", f"ctrl-s:execute-silent({me} --mark {{4}})+reload({me} --rows)+refresh-preview"]
+    fzf += ["--bind", f"ctrl-e:execute({me} --note {{4}})"]
     fzf += ["--bind", f"ctrl-v:execute-silent({me} --revoice {{4}} >>{shlex.quote(str(LOG))} 2>&1 &)"]
     fzf += ["--bind", f"ctrl-n:execute({me} --new)+reload({me} --rows)"]
     fzf += ["--bind", f"ctrl-r:reload({me} -s 2>>{shlex.quote(str(LOG))}; {me} --rows)"]
@@ -1659,7 +1672,7 @@ def main() -> None:
     ap.add_argument("--limits", action="store_true", help="each account's audio in the last 24 h and limit state")
     for hidden in ("--rows", "--new"):  # the TUI's own calls
         ap.add_argument(hidden, action="store_true", help=argparse.SUPPRESS)
-    for hidden in ("--preview", "--mark", "--revoice", "--play"):
+    for hidden in ("--preview", "--mark", "--revoice", "--play", "--note"):
         ap.add_argument(hidden, metavar="ID", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if args.rows:
@@ -1672,6 +1685,8 @@ def main() -> None:
         return revoice(args.revoice)
     if args.play:
         return play(args.play)
+    if args.note:
+        return note(args.note)
     if args.new:
         return new()
     if args.setup:
