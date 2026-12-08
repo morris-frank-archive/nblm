@@ -11,14 +11,13 @@
                               its audio in fresh voices (cappy speech revoice; edit
                               <audio>.revoiced.md to cut lines), ^e edits a published episode's
                               notes and tags (the site's podcast:note), ^n creates a notebook from a pasted
-                              link, file or folder, ^t works the Zotero tag queue (nblm -q) in the
-                              background, ^r syncs every account
+                              link, file or folder, ^r syncs (as nblm -s)
   nblm PATH [PATH ...]        create a notebook from the files (a folder = all its files, a Zotero
                               collection or item link = its PDFs)
        [-t TITLE] [-f EPISODE_FOCUS] [-l LANG] [-a ACCOUNT]
-  nblm -s                     sync every account's notebooks, no TUI
-  nblm -q                     sync, then work the Zotero tag queue: each item (a paper, or one PDF
-                              attachment) tagged `nblm` gets a notebook and becomes `nblm:pending`;
+  nblm -s                     sync every account's notebooks, then work the Zotero tag queue: each
+                              item (a paper, or one PDF attachment) tagged `nblm` gets a notebook and
+                              becomes `nblm:pending`;
                               a later run files its audio back and tags it `nblm:done`; an account
                               at its daily audio limit passes the item to the next signed-in one
   nblm -b                     backfill: file the audio of every notebook whose sources are all papers
@@ -1475,7 +1474,7 @@ def tui() -> None:
     synced = (
         json.loads(f.read_text()).get("synced", "")[:16].replace("T", " ") if (f := OUT / "index.json").exists() else ""
     )
-    head = "enter play · ^o web · ^z paper · ^s podcast · ^e notes · ^v revoice · ^n new · ^t queue"
+    head = "enter play · ^o web · ^z paper · ^s podcast · ^e notes · ^v revoice · ^n new"
     head += f" · ^r sync (last {synced or 'never'}) · log {LOG}"
     fzf = ["fzf", "--ansi", "-d", "\t", "--with-nth", "5", "--tiebreak", "index", "--header", head]
     fzf += ["--preview", f"{me} --preview {{4}}", "--preview-window", "right,50%,wrap,<120(up,70%,wrap)"]
@@ -1486,7 +1485,6 @@ def tui() -> None:
     fzf += ["--bind", f"ctrl-s:execute-silent({me} --mark {{4}})+reload({me} --rows)+refresh-preview"]
     fzf += ["--bind", f"ctrl-e:execute({me} --note {{4}})"]
     fzf += ["--bind", f"ctrl-v:execute-silent({me} --revoice {{4}} >>{shlex.quote(str(LOG))} 2>&1 &)"]
-    fzf += ["--bind", f"ctrl-t:execute-silent({me} -q >>{shlex.quote(str(LOG))} 2>&1 &)"]  # Zotero tag queue
     fzf += ["--bind", f"ctrl-n:execute({me} --new)+reload({me} --rows)"]
     fzf += ["--bind", f"ctrl-r:reload({me} -s 2>>{shlex.quote(str(LOG))}; {me} --rows)"]
     subprocess.run(fzf, input=tui_rows(), text=True)
@@ -1683,10 +1681,7 @@ def main() -> None:
         help="email that creates it: an [[enterprise]] account or a signed-in Chrome "
         "account (default: the first Chrome account, consumer NotebookLM)",
     )
-    ap.add_argument("-s", "--sync", action="store_true", help="sync every account, no TUI")
-    ap.add_argument(
-        "-q", "--queue", action="store_true", help="sync, then create notebooks for Zotero items tagged nblm"
-    )
+    ap.add_argument("-s", "--sync", action="store_true", help="sync every account and the Zotero queue, no TUI")
     ap.add_argument("-b", "--backfill", action="store_true", help="file audio of notebooks built from Zotero papers")
     ap.add_argument("-p", "--publish", action="store_true", help="publish the marked notebooks as an unlisted podcast")
     ap.add_argument("--setup", action="store_true", help="write the config step by step")
@@ -1726,11 +1721,9 @@ def main() -> None:
             sys.exit(f"create failed: {e}")
         print(url)
         return webbrowser.open(url)
-    if args.sync or args.queue or not (OUT / "index.json").exists():
+    if args.sync or not (OUT / "index.json").exists():
         sync()
-    if args.queue:
-        if not load()[2]:
-            sys.exit("-q needs [zotero] group")
+    if args.sync and load()[2]:
         accounts = [args.account] if args.account else [s.email for c in load()[0] for s in discover(c)]
         led = json.loads(LIMITS.read_text()) if LIMITS.exists() and not args.account else {}
         resting = [a for a in accounts if (f := free_at(led.get(a, {}))) and f > datetime.now(UTC)]
@@ -1739,7 +1732,7 @@ def main() -> None:
             print(f"queue: at the daily audio limit, skipped: {', '.join(resting)}", file=sys.stderr)
         for lib in libraries():
             queue(lib, accounts, args.focus, args.lang)
-    if not (args.sync or args.queue):
+    if not args.sync:
         config()  # a broken config is set up before the TUI, not inside a background ^r
         tui()
 

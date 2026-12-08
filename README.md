@@ -68,11 +68,10 @@ transcripts into Zotero. The first run may raise the Keychain prompt for "Chrome
 ## Usage
 
 ```sh
-nblm                                  # the TUI; ^r syncs every account
+nblm                                  # the TUI; ^r syncs (as nblm -s)
 nblm ~/papers/amp -t "Antimicrobial peptides" -f "for agronomists: modes of action, field evidence"
 nblm "https://www.zotero.org/groups/…/collections/…"   # a Zotero collection's PDFs
-nblm -s                               # sync only, no TUI
-nblm -q                               # sync, then work the Zotero `nblm` tag queue
+nblm -s                               # sync every account and the Zotero `nblm` tag queue, no TUI
 nblm -p                               # publish the marked notebooks
 ```
 
